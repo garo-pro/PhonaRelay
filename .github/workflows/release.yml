@@ -306,6 +306,10 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+      # Lets clients skip the engine and CUDA archives when their files did not
+      # change (see the script's header).
+      - name: Package manifests
+        run: python3 scripts/release-manifest.py artifacts "$LABEL"
       - name: Sign
         env:
           MINISIGN2_SECRET_KEY: ${{ secrets.MINISIGN2_SECRET_KEY }}
@@ -334,7 +338,7 @@ jobs:
           # SLH-DSA key and .minisig for an Ed25519 key.
           sign() {
             printf '%s\n' "$1" > "$RUNNER_TEMP/release.key"
-            for file in artifacts/*.zip artifacts/*.tar.gz; do
+            for file in artifacts/*.zip artifacts/*.tar.gz artifacts/verbarelay-manifest-*.json; do
               # minisign reads the password from stdin when it is not a terminal.
               printf '%s\n' "$2" |
                 "$minisign" -S -s "$RUNNER_TEMP/release.key" -m "$file" -t "VerbaRelay $LABEL $(basename "$file")"

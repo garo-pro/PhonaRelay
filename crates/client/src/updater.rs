@@ -6,7 +6,9 @@
 //! updater has no user interface at all and also runs on Linux:
 //!
 //! 1. check GitHub releases every N minutes (the user setting) or when asked from the tray,
-//! 2. download and verify the archive in the background (no progress bar),
+//! 2. download and verify the archive in the background (no progress bar); the
+//!    native libraries (whisper/ggml, CUDA) only when the signed package manifest
+//!    shows that an installed file changed,
 //! 3. wait until no transcription is running,
 //! 4. swap the files and restart.
 //!
@@ -14,6 +16,7 @@
 //! every replaced file is first moved aside as `*.old` and cleaned up after the
 //! restart.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -23,7 +26,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::UpdateSettings;
 use crate::ipc::UpdateCheck;
-use crate::release::{self, BuildInfo, Release};
+use crate::release::{self, BuildInfo, PackageEntry, PackageManifest, Release};
 
 /// An update that is downloaded, verified and extracted, ready to be applied.
 #[derive(Debug, Clone)]
@@ -96,7 +99,89 @@ pub async fn check(
     Ok(pick_candidate(info, settings, &releases, dev_commit.as_deref()))
 }
 
+/// Whether every file of `package` is installed with the hash the manifest names.
+/// `skip` lists files that are left out of the comparison.
+fn package_current(
+    package: &PackageEntry,
+    skip: &BTreeMap<String, String>,
+    matches: &impl Fn(&Path, &str) -> bool,
+) -> bool {
+    package
+        .files
+        .iter()
+        .filter(|(name, _)| !skip.contains_key(*name))
+        .all(|(name, hash)| {
+            let path = Path::new(name);
+            release::is_safe_relative(path) && matches(path, hash)
+        })
+}
+
+/// Picks the archives to download. The native libraries (whisper/ggml engine and
+/// the CUDA package) come from CI caches and rarely change, so they are only
+/// downloaded when an installed file differs from the manifest. `matches` tells
+/// whether an installed file has the given SHA-256.
+pub fn plan_downloads(
+    manifest: Option<&PackageManifest>,
+    label: &str,
+    cuda_installed: bool,
+    matches: impl Fn(&Path, &str) -> bool,
+) -> Vec<String> {
+    let Some(manifest) = manifest else {
+        // A release without a manifest: download everything, as before.
+        let mut archives = vec![release::client_asset_name(label)];
+        if cuda_installed {
+            archives.push(release::cuda_asset_name(label));
+        }
+        return archives;
+    };
+    let mut archives = Vec::new();
+    match (manifest.package("client"), manifest.package("app")) {
+        // The engine is everything in the full archive that the app archive lacks.
+        (Some(client), Some(app)) => {
+            if package_current(client, &app.files, &matches) {
+                archives.push(app.asset.clone());
+            } else {
+                archives.push(client.asset.clone());
+            }
+        }
+        (Some(client), None) => archives.push(client.asset.clone()),
+        (None, _) => archives.push(release::client_asset_name(label)),
+    }
+    if cuda_installed {
+        match manifest.package("cuda") {
+            Some(cuda) if package_current(cuda, &BTreeMap::new(), &matches) => {}
+            Some(cuda) => archives.push(cuda.asset.clone()),
+            None => archives.push(release::cuda_asset_name(label)),
+        }
+    }
+    archives
+}
+
+/// Downloads and checks the package manifest. `None` if the release has none
+/// or it cannot be used; the updater then downloads every archive.
+async fn fetch_manifest(
+    client: &reqwest::Client,
+    candidate: &Candidate,
+    public_key: &str,
+    downloads: &Path,
+) -> Option<PackageManifest> {
+    let name = release::manifest_asset_name(&candidate.label);
+    candidate.release.asset(&name)?;
+    let path = downloads.join(&name);
+    let result = async {
+        release::download_signed(client, &candidate.release, &name, public_key, &path).await?;
+        let text = tokio::fs::read(&path).await?;
+        anyhow::Ok(serde_json::from_slice::<PackageManifest>(&text)?)
+    }
+    .await;
+    let _ = tokio::fs::remove_file(&path).await;
+    result
+        .inspect_err(|e| warn!("package manifest unusable, downloading every archive: {e:#}"))
+        .ok()
+}
+
 /// Downloads and extracts an update (plus the CUDA package if it is installed).
+/// Native libraries that are already installed unchanged are not downloaded again.
 pub async fn stage(
     client: &reqwest::Client,
     info: &BuildInfo,
@@ -109,10 +194,19 @@ pub async fn stage(
     let staging_dir = data_dir.join("update-staging");
     let _ = tokio::fs::remove_dir_all(&staging_dir).await;
 
-    let mut archives = vec![release::client_asset_name(&candidate.label)];
-    if crate::packages::cuda_installed(install_dir) {
-        archives.push(release::cuda_asset_name(&candidate.label));
-    }
+    let manifest = fetch_manifest(client, candidate, public_key, &downloads).await;
+    let cuda_installed = crate::packages::cuda_installed(install_dir);
+    let label = candidate.label.clone();
+    let dir = install_dir.to_path_buf();
+    // Hashing the installed libraries reads a few hundred MB; keep it off the runtime.
+    let archives = tokio::task::spawn_blocking(move || {
+        plan_downloads(manifest.as_ref(), &label, cuda_installed, |relative, hash| {
+            release::file_sha256(&dir.join(relative)).is_some_and(|h| h.eq_ignore_ascii_case(hash))
+        })
+    })
+    .await?;
+    info!(archives = ?archives, "downloading update");
+
     let mut files = Vec::new();
     for name in archives {
         let archive = downloads.join(&name);
@@ -123,7 +217,7 @@ pub async fn stage(
         files.extend(extracted);
         let _ = tokio::fs::remove_file(&archive).await;
     }
-    if crate::packages::cuda_installed(install_dir) {
+    if cuda_installed {
         let marker = PathBuf::from("cuda-package.txt");
         tokio::fs::write(staging_dir.join(&marker), format!("{}\n", candidate.label)).await?;
         files.push(marker);
@@ -352,6 +446,82 @@ mod tests {
         let releases = vec![rel("v0.1.0", false)];
         let c = pick_candidate(&info("0.1.0", "dev", "x"), &UpdateSettings::default(), &releases, None).unwrap();
         assert_eq!(c.label, "0.1.0");
+    }
+
+    fn manifest() -> PackageManifest {
+        let entry = |asset: &str, files: &[(&str, &str)]| PackageEntry {
+            asset: asset.into(),
+            files: files.iter().map(|(n, h)| (n.to_string(), h.to_string())).collect(),
+        };
+        PackageManifest {
+            packages: [
+                (
+                    "client".to_string(),
+                    entry("full.zip", &[("app", "a2"), ("LICENSE", "l"), ("libwhisper.so", "w1")]),
+                ),
+                ("app".to_string(), entry("app.zip", &[("app", "a2"), ("LICENSE", "l")])),
+                ("cuda".to_string(), entry("cuda.zip", &[("libcublas.so.12", "c1")])),
+            ]
+            .into_iter()
+            .collect(),
+        }
+    }
+
+    fn installed(files: &[(&str, &str)]) -> impl Fn(&Path, &str) -> bool {
+        let files: Vec<(PathBuf, String)> = files.iter().map(|(n, h)| (PathBuf::from(n), h.to_string())).collect();
+        move |path, hash| files.iter().any(|(p, h)| p == path && h == hash)
+    }
+
+    #[test]
+    fn unchanged_libraries_are_not_downloaded() {
+        let m = manifest();
+        let local = installed(&[("app", "a1"), ("libwhisper.so", "w1"), ("libcublas.so.12", "c1")]);
+        assert_eq!(plan_downloads(Some(&m), "dev", true, &local), vec!["app.zip"]);
+    }
+
+    #[test]
+    fn changed_libraries_are_downloaded() {
+        let m = manifest();
+        let local = installed(&[("libwhisper.so", "w0"), ("libcublas.so.12", "c0")]);
+        assert_eq!(
+            plan_downloads(Some(&m), "dev", true, &local),
+            vec!["full.zip", "cuda.zip"]
+        );
+        // Without the CUDA package installed it is never downloaded.
+        assert_eq!(plan_downloads(Some(&m), "dev", false, &local), vec!["full.zip"]);
+    }
+
+    #[test]
+    fn unsafe_manifest_paths_force_a_download() {
+        let mut m = manifest();
+        m.packages
+            .get_mut("client")
+            .unwrap()
+            .files
+            .insert("../evil".into(), "x".into());
+        let local = |_: &Path, _: &str| true;
+        assert_eq!(plan_downloads(Some(&m), "dev", false, local), vec!["full.zip"]);
+    }
+
+    #[test]
+    fn releases_without_manifest_download_everything() {
+        let archives = plan_downloads(None, "1.0.0", true, |_: &Path, _: &str| true);
+        assert_eq!(
+            archives,
+            vec![release::client_asset_name("1.0.0"), release::cuda_asset_name("1.0.0")]
+        );
+    }
+
+    #[test]
+    fn hashes_installed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("lib");
+        std::fs::write(&file, "abc").unwrap();
+        assert_eq!(
+            release::file_sha256(&file).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert!(release::file_sha256(&dir.path().join("missing")).is_none());
     }
 
     #[test]
