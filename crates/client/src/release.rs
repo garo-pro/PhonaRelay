@@ -8,7 +8,12 @@
 //! * every archive has a minisign signature next to it: `<asset>.minisig2`
 //!   (SLH-DSA, minisign 2) and, while old clients still need it, `<asset>.minisig`
 //!   (Ed25519). The update key compiled into a build decides which one it checks.
+//! * since the package manifests, every platform also has a signed
+//!   `verbarelay-manifest-<label>-<target>.json` with the SHA-256 of each file in
+//!   its archives, and a `verbarelay-app-…` archive without the native libraries,
+//!   so the updater can skip libraries that did not change.
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
@@ -89,6 +94,52 @@ pub fn client_asset_name(label: &str) -> String {
 
 pub fn cuda_asset_name(label: &str) -> String {
     format!("verbarelay-cuda-{label}-{}.zip", target_label())
+}
+
+/// The signed list of archives and file hashes for this platform.
+pub fn manifest_asset_name(label: &str) -> String {
+    format!("verbarelay-manifest-{label}-{}.json", target_label())
+}
+
+/// Contents of `verbarelay-manifest-<label>-<target>.json`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PackageManifest {
+    pub packages: BTreeMap<String, PackageEntry>,
+}
+
+/// One archive of a release and the SHA-256 (hex) of every file in it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PackageEntry {
+    pub asset: String,
+    pub files: BTreeMap<String, String>,
+}
+
+impl PackageManifest {
+    pub fn package(&self, name: &str) -> Option<&PackageEntry> {
+        self.packages.get(name)
+    }
+}
+
+/// Whether a relative path from an archive or manifest stays inside the
+/// installation directory.
+pub fn is_safe_relative(path: &Path) -> bool {
+    path.components().next().is_some() && path.components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+/// SHA-256 of a file as lowercase hex, or `None` if it cannot be read.
+pub fn file_sha256(path: &Path) -> Option<String> {
+    use sha2::Digest;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hash = sha2::Sha256::default();
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let read = file.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        hash.update(&buffer[..read]);
+    }
+    Some(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 pub const DEV_TAG: &str = "dev";
