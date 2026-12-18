@@ -25,6 +25,8 @@ pub fn tls_config(extra_ca: Option<&std::path::Path>) -> anyhow::Result<Arc<TlsC
                 .context("adding CA certificate")?;
         }
     }
+    // The ring provider lacks post-quantum key exchange; we keep it to avoid pulling in aws-lc-rs.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = TlsConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
