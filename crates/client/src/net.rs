@@ -25,7 +25,8 @@ pub fn tls_config(extra_ca: Option<&std::path::Path>) -> anyhow::Result<Arc<TlsC
                 .context("adding CA certificate")?;
         }
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    // aws-lc-rs offers the hybrid X25519MLKEM768 key exchange first and falls back to classic groups for older servers.
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = TlsConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .context("configuring TLS")?
