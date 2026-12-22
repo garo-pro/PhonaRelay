@@ -4,8 +4,11 @@
 //! agent itself never runs a GUI loop. The icon talks to the agent over the
 //! local control channel and shows its state in the tooltip. Started by the
 //! agent it exits when its stdin closes, which happens however the agent ends;
-//! started by hand it exits when the agent stops answering. Its menu opens the
-//! settings, checks for updates now and stops the client.
+//! started by hand it exits when the agent stops answering. Activating it opens
+//! the settings; its menu also checks for updates now and stops the client.
+//!
+//! Windows has its own icon (`tray_windows`), which works from the keyboard;
+//! the other platforms use the one of wxWidgets.
 
 use std::cell::Cell;
 use std::io::Read;
@@ -18,10 +21,8 @@ use wxdragon::timer::Timer;
 
 use crate::config::Paths;
 use crate::ipc::{self, AgentStatus};
-
-const ID_SETTINGS: Id = ID_HIGHEST + 1;
-const ID_CHECK_UPDATES: Id = ID_HIGHEST + 2;
-const ID_EXIT: Id = ID_HIGHEST + 3;
+#[cfg(windows)]
+use crate::tray_windows::{Action, TrayIcon};
 
 /// How often the agent's status is polled.
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
@@ -32,6 +33,8 @@ enum TrayEvent {
     Status(AgentStatus),
     AgentGone,
     UpdateAnswer(String),
+    #[cfg(windows)]
+    Action(Action),
 }
 
 /// Runs the tray icon until the agent stops or the user exits.
@@ -43,26 +46,7 @@ pub fn run(paths: Paths, attached: bool) {
 
         // Never shown: the parent of message boxes and the owner of the timer.
         let host = Frame::builder().with_title("PhonaRelay").build();
-        let icon = Rc::new(TaskBarIcon::builder().build());
-        let bitmap = Rc::new(Bitmap::from_rgba(&icon_rgba(), ICON_SIZE, ICON_SIZE));
-        let set_tooltip = {
-            let icon = icon.clone();
-            let bitmap = bitmap.clone();
-            move |text: &str| {
-                if let Some(bitmap) = bitmap.as_ref() {
-                    icon.set_icon(bitmap, text);
-                }
-            }
-        };
-        set_tooltip("PhonaRelay");
-
-        let mut menu = Menu::builder()
-            .append_item(ID_SETTINGS, "Settings...", "")
-            .append_item(ID_CHECK_UPDATES, "Check for updates now", "")
-            .append_separator()
-            .append_item(ID_EXIT, "Exit", "")
-            .build();
-        icon.set_popup_menu(&mut menu);
+        let icon = Rc::new(new_icon(&tx));
 
         let settings: Rc<Cell<Option<Frame>>> = Rc::new(Cell::new(None));
         let open_settings = {
@@ -70,6 +54,9 @@ pub fn run(paths: Paths, attached: bool) {
             let paths = paths.clone();
             move || match settings.get().filter(|f| f.is_valid()) {
                 Some(frame) => {
+                    if frame.is_iconized() {
+                        frame.iconize(false);
+                    }
                     frame.show(true);
                     frame.raise();
                 }
@@ -83,44 +70,43 @@ pub fn run(paths: Paths, attached: bool) {
                 if done.replace(true) {
                     return;
                 }
-                icon.remove_icon();
-                icon.destroy();
+                remove_icon(&icon);
                 host.destroy();
                 app.exit_main_loop();
             }
         };
 
         let checking = Rc::new(Cell::new(false));
-        icon.on_menu({
-            let open_settings = open_settings.clone();
-            let quit = quit.clone();
+        let check_updates = {
             let checking = checking.clone();
             let paths = paths.clone();
             let tx = tx.clone();
-            move |event| match event.get_id() {
-                ID_SETTINGS => open_settings(),
-                ID_CHECK_UPDATES => {
-                    if checking.replace(true) {
-                        return;
-                    }
-                    let paths = paths.clone();
-                    let tx = tx.clone();
-                    std::thread::spawn(move || {
-                        let answer = ipc::send_blocking(&paths, "check-updates")
-                            .unwrap_or_else(|e| format!("The update check failed: {e:#}"));
-                        let _ = tx.send(TrayEvent::UpdateAnswer(answer));
-                    });
+            move || {
+                if checking.replace(true) {
+                    return;
                 }
-                ID_EXIT => {
-                    // Remove the icon first: the agent ending closes our stdin.
-                    quit();
-                    let _ = ipc::send_blocking(&paths, "quit");
-                }
-                _ => {}
+                let paths = paths.clone();
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let answer = ipc::send_blocking(&paths, "check-updates")
+                        .unwrap_or_else(|e| format!("The update check failed: {e:#}"));
+                    let _ = tx.send(TrayEvent::UpdateAnswer(answer));
+                });
             }
-        });
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
-        icon.on_left_double_click(move |_| open_settings());
+        };
+        let exit = {
+            let quit = quit.clone();
+            let paths = paths.clone();
+            move || {
+                // Remove the icon first: the agent ending closes our stdin.
+                quit();
+                let _ = ipc::send_blocking(&paths, "quit");
+            }
+        };
+
+        // Windows queues the user's choices; they are handled with the events.
+        #[cfg(not(windows))]
+        bind_menu(&icon, open_settings.clone(), check_updates.clone(), exit.clone());
 
         if attached {
             let gone_tx = tx.clone();
@@ -166,11 +152,17 @@ pub fn run(paths: Paths, attached: bool) {
                     TrayEvent::Status(status) => {
                         let text = tooltip_text(&status);
                         if text != tooltip {
-                            set_tooltip(&text);
+                            set_tooltip(&icon, &text);
                             tooltip = text;
                         }
                     }
                     TrayEvent::AgentGone => quit(),
+                    #[cfg(windows)]
+                    TrayEvent::Action(Action::OpenSettings) => open_settings(),
+                    #[cfg(windows)]
+                    TrayEvent::Action(Action::CheckUpdates) => check_updates(),
+                    #[cfg(windows)]
+                    TrayEvent::Action(Action::Exit) => exit(),
                     TrayEvent::UpdateAnswer(answer) => {
                         checking.set(false);
                         // No ticks inside the modal loop: quitting would destroy the box's parent.
@@ -186,6 +178,95 @@ pub fn run(paths: Paths, attached: bool) {
         });
         timer.start(200, false);
     });
+}
+
+/// The icon, or `None` if it could not be created.
+#[cfg(windows)]
+type Icon = std::cell::RefCell<Option<TrayIcon>>;
+
+#[cfg(windows)]
+fn new_icon(tx: &mpsc::Sender<TrayEvent>) -> Icon {
+    let tx = tx.clone();
+    let icon = TrayIcon::new(&icon_rgba(), ICON_SIZE, "PhonaRelay", move |action| {
+        let _ = tx.send(TrayEvent::Action(action));
+    });
+    let icon = icon.inspect_err(|e| tracing::warn!("creating the tray icon failed: {e}"));
+    std::cell::RefCell::new(icon.ok())
+}
+
+#[cfg(windows)]
+fn set_tooltip(icon: &Icon, text: &str) {
+    if let Some(icon) = icon.borrow().as_ref() {
+        icon.set_tooltip(text);
+    }
+}
+
+#[cfg(windows)]
+fn remove_icon(icon: &Icon) {
+    icon.borrow_mut().take();
+}
+
+#[cfg(not(windows))]
+const ID_SETTINGS: Id = ID_HIGHEST + 1;
+#[cfg(not(windows))]
+const ID_CHECK_UPDATES: Id = ID_HIGHEST + 2;
+#[cfg(not(windows))]
+const ID_EXIT: Id = ID_HIGHEST + 3;
+
+#[cfg(not(windows))]
+struct Icon {
+    icon: TaskBarIcon,
+    bitmap: Option<Bitmap>,
+}
+
+#[cfg(not(windows))]
+fn new_icon(_tx: &mpsc::Sender<TrayEvent>) -> Icon {
+    let icon = Icon {
+        icon: TaskBarIcon::builder().build(),
+        bitmap: Bitmap::from_rgba(&icon_rgba(), ICON_SIZE, ICON_SIZE),
+    };
+    set_tooltip(&icon, "PhonaRelay");
+    let mut menu = Menu::builder()
+        .append_item(ID_SETTINGS, "Settings...", "")
+        .append_item(ID_CHECK_UPDATES, "Check for updates now", "")
+        .append_separator()
+        .append_item(ID_EXIT, "Exit", "")
+        .build();
+    icon.icon.set_popup_menu(&mut menu);
+    icon
+}
+
+#[cfg(not(windows))]
+fn set_tooltip(icon: &Icon, text: &str) {
+    if let Some(bitmap) = icon.bitmap.as_ref() {
+        icon.icon.set_icon(bitmap, text);
+    }
+}
+
+#[cfg(not(windows))]
+fn remove_icon(icon: &Icon) {
+    icon.icon.remove_icon();
+    icon.icon.destroy();
+}
+
+#[cfg(not(windows))]
+fn bind_menu(
+    icon: &Icon,
+    open_settings: impl Fn() + Clone + 'static,
+    check_updates: impl Fn() + 'static,
+    exit: impl Fn() + 'static,
+) {
+    icon.icon.on_menu({
+        let open_settings = open_settings.clone();
+        move |event| match event.get_id() {
+            ID_SETTINGS => open_settings(),
+            ID_CHECK_UPDATES => check_updates(),
+            ID_EXIT => exit(),
+            _ => {}
+        }
+    });
+    #[cfg(target_os = "linux")]
+    icon.icon.on_left_double_click(move |_| open_settings());
 }
 
 fn tooltip_text(status: &AgentStatus) -> String {
