@@ -7,9 +7,9 @@
 //!
 //! 1. check GitHub releases every N minutes (the user setting) or when asked from the tray,
 //! 2. download and verify the archive in the background (no progress bar); the
-//!    native libraries (whisper/ggml, CUDA) only when the signed package manifest
+//!    native libraries (Piper, onnxruntime) only when the signed package manifest
 //!    shows that an installed file changed,
-//! 3. wait until no transcription is running,
+//! 3. wait until nothing is being spoken,
 //! 4. swap the files and restart.
 //!
 //! Running executables cannot be overwritten on Windows but can be renamed, so
@@ -116,49 +116,31 @@ fn package_current(
         })
 }
 
-/// Picks the archives to download. The native libraries (whisper/ggml engine and
-/// the CUDA package) come from CI caches and rarely change, so they are only
+/// Picks the archive to download. The native libraries (Piper engine,
+/// onnxruntime, espeak-ng data) come from CI caches and rarely change, so they are only
 /// downloaded when an installed file differs from the manifest. `matches` tells
 /// whether an installed file has the given SHA-256.
-pub fn plan_downloads(
-    manifest: Option<&PackageManifest>,
-    label: &str,
-    cuda_installed: bool,
-    matches: impl Fn(&Path, &str) -> bool,
-) -> Vec<String> {
+pub fn plan_download(manifest: Option<&PackageManifest>, label: &str, matches: impl Fn(&Path, &str) -> bool) -> String {
     let Some(manifest) = manifest else {
         // A release without a manifest: download everything, as before.
-        let mut archives = vec![release::client_asset_name(label)];
-        if cuda_installed {
-            archives.push(release::cuda_asset_name(label));
-        }
-        return archives;
+        return release::client_asset_name(label);
     };
-    let mut archives = Vec::new();
     match (manifest.package("client"), manifest.package("app")) {
         // The engine is everything in the full archive that the app archive lacks.
         (Some(client), Some(app)) => {
             if package_current(client, &app.files, &matches) {
-                archives.push(app.asset.clone());
+                app.asset.clone()
             } else {
-                archives.push(client.asset.clone());
+                client.asset.clone()
             }
         }
-        (Some(client), None) => archives.push(client.asset.clone()),
-        (None, _) => archives.push(release::client_asset_name(label)),
+        (Some(client), None) => client.asset.clone(),
+        (None, _) => release::client_asset_name(label),
     }
-    if cuda_installed {
-        match manifest.package("cuda") {
-            Some(cuda) if package_current(cuda, &BTreeMap::new(), &matches) => {}
-            Some(cuda) => archives.push(cuda.asset.clone()),
-            None => archives.push(release::cuda_asset_name(label)),
-        }
-    }
-    archives
 }
 
 /// Downloads and checks the package manifest. `None` if the release has none
-/// or it cannot be used; the updater then downloads every archive.
+/// or it cannot be used; the updater then downloads the full archive.
 async fn fetch_manifest(
     client: &reqwest::Client,
     candidate: &Candidate,
@@ -176,11 +158,11 @@ async fn fetch_manifest(
     .await;
     let _ = tokio::fs::remove_file(&path).await;
     result
-        .inspect_err(|e| warn!("package manifest unusable, downloading every archive: {e:#}"))
+        .inspect_err(|e| warn!("package manifest unusable, downloading the full archive: {e:#}"))
         .ok()
 }
 
-/// Downloads and extracts an update (plus the CUDA package if it is installed).
+/// Downloads and extracts an update.
 /// Native libraries that are already installed unchanged are not downloaded again.
 pub async fn stage(
     client: &reqwest::Client,
@@ -195,33 +177,23 @@ pub async fn stage(
     let _ = tokio::fs::remove_dir_all(&staging_dir).await;
 
     let manifest = fetch_manifest(client, candidate, public_key, &downloads).await;
-    let cuda_installed = crate::packages::cuda_installed(install_dir);
     let label = candidate.label.clone();
     let dir = install_dir.to_path_buf();
-    // Hashing the installed libraries reads a few hundred MB; keep it off the runtime.
-    let archives = tokio::task::spawn_blocking(move || {
-        plan_downloads(manifest.as_ref(), &label, cuda_installed, |relative, hash| {
+    // Hashing the installed libraries reads some 50 MB; keep it off the runtime.
+    let name = tokio::task::spawn_blocking(move || {
+        plan_download(manifest.as_ref(), &label, |relative, hash| {
             release::file_sha256(&dir.join(relative)).is_some_and(|h| h.eq_ignore_ascii_case(hash))
         })
     })
     .await?;
-    info!(archives = ?archives, "downloading update");
+    info!(archive = %name, "downloading update");
 
-    let mut files = Vec::new();
-    for name in archives {
-        let archive = downloads.join(&name);
-        release::download_signed(client, &candidate.release, &name, public_key, &archive).await?;
-        let staging = staging_dir.clone();
-        let archive_path = archive.clone();
-        let extracted = tokio::task::spawn_blocking(move || release::extract_zip(&archive_path, &staging)).await??;
-        files.extend(extracted);
-        let _ = tokio::fs::remove_file(&archive).await;
-    }
-    if cuda_installed {
-        let marker = PathBuf::from("cuda-package.txt");
-        tokio::fs::write(staging_dir.join(&marker), format!("{}\n", candidate.label)).await?;
-        files.push(marker);
-    }
+    let archive = downloads.join(&name);
+    release::download_signed(client, &candidate.release, &name, public_key, &archive).await?;
+    let staging = staging_dir.clone();
+    let archive_path = archive.clone();
+    let files = tokio::task::spawn_blocking(move || release::extract_zip(&archive_path, &staging)).await??;
+    let _ = tokio::fs::remove_file(&archive).await;
     let exe_name = std::env::current_exe()?
         .file_name()
         .map(PathBuf::from)
@@ -270,14 +242,24 @@ pub fn apply(staged: &StagedUpdate, install_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Removes `*.old` files left by the previous update.
+/// Removes `*.old` files left by the previous update, also in subdirectories:
+/// espeak-ng would take them for voices.
 pub fn cleanup_old_files(install_dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(install_dir) else {
+    for dir in ["espeak-ng-data", "licenses"] {
+        remove_old_files(&install_dir.join(dir), true);
+    }
+    remove_old_files(install_dir, false);
+}
+
+fn remove_old_files(dir: &Path, recursive: bool) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().is_some_and(|e| e == "old")
+        if recursive && entry.file_type().is_ok_and(|t| t.is_dir()) {
+            remove_old_files(&path, true);
+        } else if path.extension().is_some_and(|e| e == "old")
             && let Err(e) = std::fs::remove_file(&path)
         {
             debug!("could not remove {}: {e}", path.display());
@@ -381,7 +363,7 @@ pub async fn run(
     }
 }
 
-const INSTALL_NOTE: &str = "It is installed automatically when no transcription is running.";
+const INSTALL_NOTE: &str = "It is installed automatically when nothing is being spoken.";
 
 fn answer(reply: Option<oneshot::Sender<String>>, text: String) {
     if let Some(reply) = reply {
@@ -457,10 +439,12 @@ mod tests {
             packages: [
                 (
                     "client".to_string(),
-                    entry("full.zip", &[("app", "a2"), ("LICENSE", "l"), ("libwhisper.so", "w1")]),
+                    entry(
+                        "full.zip",
+                        &[("app", "a2"), ("LICENSE", "l"), ("espeak-ng-data/en_dict", "w1")],
+                    ),
                 ),
                 ("app".to_string(), entry("app.zip", &[("app", "a2"), ("LICENSE", "l")])),
-                ("cuda".to_string(), entry("cuda.zip", &[("libcublas.so.12", "c1")])),
             ]
             .into_iter()
             .collect(),
@@ -475,20 +459,15 @@ mod tests {
     #[test]
     fn unchanged_libraries_are_not_downloaded() {
         let m = manifest();
-        let local = installed(&[("app", "a1"), ("libwhisper.so", "w1"), ("libcublas.so.12", "c1")]);
-        assert_eq!(plan_downloads(Some(&m), "dev", true, &local), vec!["app.zip"]);
+        let local = installed(&[("app", "a1"), ("espeak-ng-data/en_dict", "w1")]);
+        assert_eq!(plan_download(Some(&m), "dev", &local), "app.zip");
     }
 
     #[test]
     fn changed_libraries_are_downloaded() {
         let m = manifest();
-        let local = installed(&[("libwhisper.so", "w0"), ("libcublas.so.12", "c0")]);
-        assert_eq!(
-            plan_downloads(Some(&m), "dev", true, &local),
-            vec!["full.zip", "cuda.zip"]
-        );
-        // Without the CUDA package installed it is never downloaded.
-        assert_eq!(plan_downloads(Some(&m), "dev", false, &local), vec!["full.zip"]);
+        let local = installed(&[("espeak-ng-data/en_dict", "w0")]);
+        assert_eq!(plan_download(Some(&m), "dev", &local), "full.zip");
     }
 
     #[test]
@@ -500,16 +479,13 @@ mod tests {
             .files
             .insert("../evil".into(), "x".into());
         let local = |_: &Path, _: &str| true;
-        assert_eq!(plan_downloads(Some(&m), "dev", false, local), vec!["full.zip"]);
+        assert_eq!(plan_download(Some(&m), "dev", local), "full.zip");
     }
 
     #[test]
     fn releases_without_manifest_download_everything() {
-        let archives = plan_downloads(None, "1.0.0", true, |_: &Path, _: &str| true);
-        assert_eq!(
-            archives,
-            vec![release::client_asset_name("1.0.0"), release::cuda_asset_name("1.0.0")]
-        );
+        let archive = plan_download(None, "1.0.0", |_: &Path, _: &str| true);
+        assert_eq!(archive, release::client_asset_name("1.0.0"));
     }
 
     #[test]
@@ -532,9 +508,13 @@ mod tests {
         std::fs::write(&target, "old").unwrap();
         std::fs::write(&source, "new").unwrap();
         replace_file(&source, &target).unwrap();
+        let nested = dir.path().join("espeak-ng-data").join("lang");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("en.old"), "old").unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
         assert!(dir.path().join("app.old").exists());
         cleanup_old_files(dir.path());
         assert!(!dir.path().join("app.old").exists());
+        assert!(!nested.join("en.old").exists());
     }
 }

@@ -1,6 +1,6 @@
 [package]
-name = "verbarelay-client"
-description = "Background peer that transcribes audio for a VerbaRelay server"
+name = "phonarelay-client"
+description = "Background peer that turns text into speech for a PhonaRelay server"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,7 @@ license.workspace = true
 build = "build.rs"
 
 [[bin]]
-name = "verbarelay-client"
+name = "phonarelay-client"
 path = "src/main.rs"
 
 [features]
@@ -17,7 +17,7 @@ default = ["gui"]
 gui = ["dep:wxdragon"]
 
 [dependencies]
-verbarelay-protocol.workspace = true
+phonarelay-protocol.workspace = true
 
 anyhow.workspace = true
 base64.workspace = true

@@ -1,12 +1,12 @@
 //! Starting the client with the user session.
 //!
 //! * Windows: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
-//! * Linux desktops: `~/.config/autostart/verbarelay-client.desktop`
+//! * Linux desktops: `~/.config/autostart/phonarelay-client.desktop`
 //! * Headless Linux: use the systemd user unit from `packaging/systemd/` instead.
 
 use anyhow::Context;
 
-const NAME: &str = "verbarelay-client";
+const NAME: &str = "phonarelay-client";
 
 /// Registers the current executable for autostart (idempotent).
 pub fn enable() -> anyhow::Result<()> {
@@ -57,7 +57,7 @@ mod platform {
         }
         let Some(file) = desktop_file() else { return Ok(()) };
         let contents = format!(
-            "[Desktop Entry]\nType=Application\nName=VerbaRelay client\nComment=Transcribes audio for a VerbaRelay server\nExec=\"{}\"\nTerminal=false\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n",
+            "[Desktop Entry]\nType=Application\nName=PhonaRelay client\nComment=Speaks text for a PhonaRelay server\nExec=\"{}\"\nTerminal=false\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n",
             exe.display()
         );
         if std::fs::read_to_string(&file).ok().as_deref() != Some(contents.as_str()) {

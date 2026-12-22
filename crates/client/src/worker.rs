@@ -1,13 +1,14 @@
-//! The transcription worker process.
+//! The speech worker process.
 //!
-//! All native code (whisper.cpp, GPU drivers) runs in a separate process started
-//! from the same executable (`verbarelay-client worker ...`). If a driver
+//! All native code (Piper, onnxruntime, GPU drivers) runs in a separate process started
+//! from the same executable (`phonarelay-client worker ...`). If a driver
 //! crashes, only the worker dies; the client stays connected, reports the failure
 //! and starts a new worker.
 //!
 //! Parent and worker talk over stdin/stdout with frames of
-//! `[kind: u8][length: u32 LE][payload]`, kind 1 = JSON, kind 2 = PCM bytes.
-//! Audio is passed through the pipe only and never written to disk.
+//! `[kind: u8][length: u32 LE][payload]`, kind 1 = JSON, kind 2 = audio (sample
+//! rate as u32 LE, then 16-bit PCM). Text and audio are passed through the pipes
+//! only and never written to disk.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -17,31 +18,47 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
+use phonarelay_protocol::frames::{bytes_to_pcm, pcm_to_bytes};
+use phonarelay_protocol::messages::Backend;
+use phonarelay_protocol::speech::{SpeechOptions, SpeechTask};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
-use verbarelay_protocol::frames::bytes_to_pcm;
-use verbarelay_protocol::messages::Backend;
-use verbarelay_protocol::transcript::Segment;
+use zeroize::Zeroizing;
 
-use crate::engine::{Engine, EngineDevice};
+use crate::engine::{Engine, EngineDevice, Voice};
 
 const KIND_JSON: u8 = 1;
-const KIND_PCM: u8 = 2;
-const MAX_FRAME: usize = 1 << 31;
+const KIND_AUDIO: u8 = 2;
+const MAX_FRAME: usize = 1 << 30;
+
+/// Voices kept in memory. Loading one takes about a second.
+const MAX_LOADED_VOICES: usize = 4;
+
+/// Separates pieces of text that are spoken as independent utterances.
+const UTTERANCE_BREAK: &str = "\n\n";
+
+/// What does the work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Compute {
+    pub backend: Backend,
+    /// Index of the GPU, see [`EngineDevice::index`].
+    pub device: u32,
+    /// CPU threads (0 = automatic).
+    pub threads: u32,
+}
 
 /// Requests from the parent.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum WorkerRequest {
-    /// A PCM frame with `samples` 16-bit samples follows.
-    Transcribe {
-        language: Option<String>,
-        translate: bool,
-        samples: u64,
+    Speak {
+        model: PathBuf,
+        config: PathBuf,
+        task: SpeechTask,
     },
     Cancel,
     Shutdown,
@@ -51,10 +68,17 @@ pub enum WorkerRequest {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum WorkerEvent {
-    Ready { whisper_version: String, load_ms: u64 },
-    Segment { start_ms: u64, end_ms: u64, text: String },
-    Done { language: String, processing_ms: u64 },
-    Error { message: String },
+    Ready {
+        piper_version: String,
+        load_ms: u64,
+    },
+    /// Everything was spoken. Loading the voice does not count as processing.
+    Done {
+        processing_ms: u64,
+    },
+    Error {
+        message: String,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -80,25 +104,83 @@ fn read_frame(input: &mut impl Read) -> std::io::Result<(u8, Vec<u8>)> {
     Ok((header[0], payload))
 }
 
-fn emit(event: &WorkerEvent) {
-    let json = serde_json::to_vec(event).expect("worker events serialize");
+fn emit_frame(kind: u8, payload: &[u8]) {
     let mut out = std::io::stdout().lock();
-    if write_frame(&mut out, KIND_JSON, &json).is_err() {
+    if write_frame(&mut out, kind, payload).is_err() {
         std::process::exit(0); // Parent is gone.
     }
 }
 
+fn emit(event: &WorkerEvent) {
+    emit_frame(KIND_JSON, &serde_json::to_vec(event).expect("worker events serialize"));
+}
+
+fn emit_audio(sample_rate: u32, pcm: &[i16]) {
+    let mut payload = Zeroizing::new(sample_rate.to_le_bytes().to_vec());
+    payload.extend_from_slice(&Zeroizing::new(pcm_to_bytes(pcm)));
+    emit_frame(KIND_AUDIO, &payload);
+}
+
 enum Incoming {
     Job {
-        language: Option<String>,
-        translate: bool,
-        pcm: Vec<i16>,
+        model: PathBuf,
+        config: PathBuf,
+        task: SpeechTask,
     },
     Shutdown,
 }
 
-/// Entry point of `verbarelay-client worker`.
-pub fn run_worker(install_dir: &Path, model_path: &Path, backend: Backend, threads: u32) -> anyhow::Result<()> {
+/// The loaded voices, most recently used last.
+struct LoadedVoices<'e> {
+    engine: &'e Engine,
+    compute: Compute,
+    voices: Vec<(PathBuf, Voice<'e>)>,
+}
+
+impl<'e> LoadedVoices<'e> {
+    fn get(&mut self, model: &Path, config: &Path) -> anyhow::Result<&Voice<'e>> {
+        if let Some(i) = self.voices.iter().position(|(path, _)| path == model) {
+            let entry = self.voices.remove(i);
+            self.voices.push(entry);
+        } else {
+            let Compute {
+                backend,
+                device,
+                threads,
+            } = self.compute;
+            let voice = self.engine.load_voice(model, config, backend, device, threads)?;
+            if self.voices.len() >= MAX_LOADED_VOICES {
+                self.voices.remove(0);
+            }
+            self.voices.push((model.to_path_buf(), voice));
+        }
+        Ok(&self.voices.last().expect("just added").1)
+    }
+}
+
+/// Speaks all utterances of a text with pauses between the sentences.
+fn speak_all(
+    voice: &Voice<'_>,
+    text: &str,
+    options: &SpeechOptions,
+    abort: &AtomicI32,
+    on_audio: &mut dyn FnMut(u32, &[i16]),
+) -> anyhow::Result<()> {
+    let mut first = true;
+    for utterance in text.split(UTTERANCE_BREAK).filter(|t| !t.trim().is_empty()) {
+        voice.speak(utterance, options, abort, &mut |rate, pcm| {
+            let pause = u64::from(rate) * u64::from(options.sentence_silence_ms) / 1000;
+            if !std::mem::replace(&mut first, false) && pause > 0 {
+                on_audio(rate, &vec![0; pause as usize]);
+            }
+            on_audio(rate, pcm);
+        })?;
+    }
+    Ok(())
+}
+
+/// Entry point of `phonarelay-client worker`.
+pub fn run_worker(install_dir: &Path, compute: Compute) -> anyhow::Result<()> {
     let started = Instant::now();
     let engine = match Engine::load(install_dir) {
         Ok(e) => e,
@@ -109,21 +191,17 @@ pub fn run_worker(install_dir: &Path, model_path: &Path, backend: Backend, threa
             return Err(e);
         }
     };
-    let model = match engine.load_model(model_path, backend) {
-        Ok(m) => m,
-        Err(e) => {
-            emit(&WorkerEvent::Error {
-                message: format!("{e:#}"),
-            });
-            return Err(e);
-        }
+    let mut voices = LoadedVoices {
+        engine: &engine,
+        compute,
+        voices: Vec::new(),
     };
     emit(&WorkerEvent::Ready {
-        whisper_version: engine.whisper_version(),
+        piper_version: engine.piper_version(),
         load_ms: started.elapsed().as_millis() as u64,
     });
 
-    // A reader thread receives jobs and cancel requests while the main thread transcribes.
+    // A reader thread receives jobs and cancel requests while the main thread speaks.
     let abort = Arc::new(AtomicI32::new(0));
     let (jobs_tx, jobs_rx) = std::sync::mpsc::channel::<Incoming>();
     let reader_abort = abort.clone();
@@ -131,6 +209,7 @@ pub fn run_worker(install_dir: &Path, model_path: &Path, backend: Backend, threa
         let mut stdin = std::io::stdin().lock();
         loop {
             let Ok((kind, payload)) = read_frame(&mut stdin) else {
+                reader_abort.store(1, Ordering::SeqCst);
                 let _ = jobs_tx.send(Incoming::Shutdown);
                 return;
             };
@@ -138,28 +217,9 @@ pub fn run_worker(install_dir: &Path, model_path: &Path, backend: Backend, threa
                 continue;
             }
             match serde_json::from_slice::<WorkerRequest>(&payload) {
-                Ok(WorkerRequest::Transcribe {
-                    language,
-                    translate,
-                    samples,
-                }) => {
-                    let Ok((KIND_PCM, pcm)) = read_frame(&mut stdin) else {
-                        let _ = jobs_tx.send(Incoming::Shutdown);
-                        return;
-                    };
-                    let pcm = bytes_to_pcm(&pcm);
-                    if pcm.len() as u64 != samples {
-                        emit(&WorkerEvent::Error {
-                            message: "sample count mismatch".into(),
-                        });
-                        continue;
-                    }
+                Ok(WorkerRequest::Speak { model, config, task }) => {
                     reader_abort.store(0, Ordering::SeqCst);
-                    let _ = jobs_tx.send(Incoming::Job {
-                        language,
-                        translate,
-                        pcm,
-                    });
+                    let _ = jobs_tx.send(Incoming::Job { model, config, task });
                 }
                 Ok(WorkerRequest::Cancel) => reader_abort.store(1, Ordering::SeqCst),
                 Ok(WorkerRequest::Shutdown) | Err(_) => {
@@ -171,29 +231,14 @@ pub fn run_worker(install_dir: &Path, model_path: &Path, backend: Backend, threa
         }
     });
 
-    while let Ok(Incoming::Job {
-        language,
-        translate,
-        pcm,
-    }) = jobs_rx.recv()
-    {
-        let samples: Vec<f32> = pcm.iter().map(|&s| f32::from(s) / 32768.0).collect();
-        drop(pcm);
-        let started = Instant::now();
-        let mut on_segment =
-            |start_ms: u64, end_ms: u64, text: String| emit(&WorkerEvent::Segment { start_ms, end_ms, text });
-        match model.transcribe(
-            &samples,
-            language.as_deref(),
-            translate,
-            threads,
-            &abort,
-            &mut on_segment,
-        ) {
-            Ok(language) => emit(&WorkerEvent::Done {
-                language,
-                processing_ms: started.elapsed().as_millis() as u64,
-            }),
+    while let Ok(Incoming::Job { model, config, task }) = jobs_rx.recv() {
+        let outcome = voices.get(&model, &config).and_then(|voice| {
+            let started = Instant::now();
+            speak_all(voice, &task.text, &task.options, &abort, &mut emit_audio)?;
+            Ok(started.elapsed().as_millis() as u64)
+        });
+        match outcome {
+            Ok(processing_ms) => emit(&WorkerEvent::Done { processing_ms }),
             Err(e) => emit(&WorkerEvent::Error {
                 message: format!("{e:#}"),
             }),
@@ -202,7 +247,7 @@ pub fn run_worker(install_dir: &Path, model_path: &Path, backend: Backend, threa
     Ok(())
 }
 
-/// Entry point of `verbarelay-client detect-devices`: prints the devices as JSON.
+/// Entry point of `phonarelay-client detect-devices`: prints the devices as JSON.
 pub fn run_detect(install_dir: &Path) -> anyhow::Result<()> {
     let engine = Engine::load(install_dir)?;
     println!("{}", serde_json::to_string(&engine.devices()?)?);
@@ -226,7 +271,7 @@ fn command(args: &[&str]) -> anyhow::Result<tokio::process::Command> {
     Ok(cmd)
 }
 
-/// Lists the compute devices in a child process (a crashing driver cannot hurt us).
+/// Lists the GPUs in a child process (a crashing driver cannot hurt us).
 pub async fn detect_devices() -> anyhow::Result<Vec<EngineDevice>> {
     let output = tokio::time::timeout(
         Duration::from_secs(60),
@@ -253,14 +298,6 @@ pub async fn detect_devices() -> anyhow::Result<Vec<EngineDevice>> {
     Ok(serde_json::from_str(json)?)
 }
 
-/// Result of one transcription in the worker.
-#[derive(Debug)]
-pub struct WorkerOutput {
-    pub language: String,
-    pub processing_ms: u64,
-    pub segments: Vec<Segment>,
-}
-
 /// Errors of a worker run.
 #[derive(Debug, thiserror::Error)]
 pub enum WorkerError {
@@ -272,13 +309,18 @@ pub enum WorkerError {
     Failed(String),
 }
 
-/// A running worker with a loaded model.
+/// A running worker.
 pub struct WorkerHandle {
     child: Child,
     stdin: Arc<Mutex<ChildStdin>>,
     stdout: BufReader<ChildStdout>,
-    pub backend: Backend,
-    pub model_path: PathBuf,
+    pub compute: Compute,
+}
+
+/// One message from the worker.
+enum WorkerMessage {
+    Event(WorkerEvent),
+    Audio(u32, Zeroizing<Vec<i16>>),
 }
 
 async fn write_frame_async(stdin: &Mutex<ChildStdin>, kind: u8, payload: &[u8]) -> std::io::Result<()> {
@@ -289,7 +331,7 @@ async fn write_frame_async(stdin: &Mutex<ChildStdin>, kind: u8, payload: &[u8]) 
     stdin.flush().await
 }
 
-async fn read_event(stdout: &mut BufReader<ChildStdout>) -> Result<WorkerEvent, WorkerError> {
+async fn read_message(stdout: &mut BufReader<ChildStdout>) -> Result<WorkerMessage, WorkerError> {
     loop {
         let mut header = [0u8; 5];
         stdout.read_exact(&mut header).await.map_err(|_| WorkerError::Crashed)?;
@@ -297,31 +339,37 @@ async fn read_event(stdout: &mut BufReader<ChildStdout>) -> Result<WorkerEvent, 
         if len > MAX_FRAME {
             return Err(WorkerError::Crashed);
         }
-        let mut payload = vec![0u8; len];
+        let mut payload = Zeroizing::new(vec![0u8; len]);
         stdout
             .read_exact(&mut payload)
             .await
             .map_err(|_| WorkerError::Crashed)?;
-        if header[0] == KIND_JSON {
-            return serde_json::from_slice(&payload)
-                .map_err(|e| WorkerError::Failed(format!("invalid worker message: {e}")));
+        match header[0] {
+            KIND_JSON => {
+                return serde_json::from_slice(&payload)
+                    .map(WorkerMessage::Event)
+                    .map_err(|e| WorkerError::Failed(format!("invalid worker message: {e}")));
+            }
+            KIND_AUDIO if len >= 4 => {
+                let rate = u32::from_le_bytes(payload[..4].try_into().expect("4 bytes"));
+                return Ok(WorkerMessage::Audio(rate, Zeroizing::new(bytes_to_pcm(&payload[4..]))));
+            }
+            _ => {}
         }
     }
 }
 
 impl WorkerHandle {
-    /// Starts a worker and waits until the model is loaded.
-    pub async fn start(model_path: &Path, backend: Backend, threads: u32) -> anyhow::Result<Self> {
-        let model = model_path.to_string_lossy().to_string();
-        let threads_arg = threads.to_string();
+    /// Starts a worker and waits until the engine is loaded.
+    pub async fn start(compute: Compute) -> anyhow::Result<Self> {
         let mut child = command(&[
             "worker",
-            "--model",
-            &model,
             "--backend",
-            backend.as_str(),
+            compute.backend.as_str(),
+            "--device",
+            &compute.device.to_string(),
             "--threads",
-            &threads_arg,
+            &compute.threads.to_string(),
         ])?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -332,7 +380,7 @@ impl WorkerHandle {
         let stdin = Arc::new(Mutex::new(child.stdin.take().context("worker stdin")?));
         let mut stdout = BufReader::new(child.stdout.take().context("worker stdout")?);
 
-        // Native log lines (warnings from whisper.cpp / ggml) go to our log.
+        // Native log lines (warnings from onnxruntime) go to our log.
         if let Some(stderr) = child.stderr.take() {
             tokio::spawn(async move {
                 use tokio::io::AsyncBufReadExt;
@@ -345,90 +393,67 @@ impl WorkerHandle {
             });
         }
 
-        match tokio::time::timeout(Duration::from_secs(300), read_event(&mut stdout)).await {
-            Ok(Ok(WorkerEvent::Ready {
-                whisper_version,
-                load_ms,
-            })) => {
-                info!(%backend, model = %model, load_ms, whisper = %whisper_version, "worker ready");
+        match tokio::time::timeout(Duration::from_secs(60), read_message(&mut stdout)).await {
+            Ok(Ok(WorkerMessage::Event(WorkerEvent::Ready { piper_version, load_ms }))) => {
+                info!(backend = %compute.backend, load_ms, piper = %piper_version, "worker ready");
             }
-            Ok(Ok(WorkerEvent::Error { message })) => bail!("{message}"),
-            Ok(Ok(other)) => bail!("unexpected worker message: {other:?}"),
+            Ok(Ok(WorkerMessage::Event(WorkerEvent::Error { message }))) => bail!("{message}"),
+            Ok(Ok(_)) => bail!("unexpected worker message"),
             Ok(Err(e)) => bail!("{e}"),
-            Err(_) => bail!("loading the model took too long"),
+            Err(_) => bail!("loading the engine took too long"),
         }
         Ok(Self {
             child,
             stdin,
             stdout,
-            backend,
-            model_path: model_path.to_path_buf(),
+            compute,
         })
     }
 
-    /// Transcribes audio, reporting segments as they come.
-    pub async fn transcribe(
+    /// Speaks a text, reporting audio (sample rate and samples) as it is produced.
+    /// Returns the processing time in milliseconds.
+    pub async fn speak(
         &mut self,
-        pcm: &[i16],
-        language: Option<String>,
-        translate: bool,
+        model: &Path,
+        config: &Path,
+        task: &SpeechTask,
         cancel: &CancellationToken,
-        mut on_segment: impl FnMut(Segment),
-    ) -> Result<WorkerOutput, WorkerError> {
-        let request = WorkerRequest::Transcribe {
-            language,
-            translate,
-            samples: pcm.len() as u64,
+        mut on_audio: impl FnMut(u32, &[i16]),
+    ) -> Result<u64, WorkerError> {
+        let request = WorkerRequest::Speak {
+            model: model.to_path_buf(),
+            config: config.to_path_buf(),
+            task: task.clone(),
         };
-        let json = serde_json::to_vec(&request).expect("requests serialize");
-        let bytes = zeroize::Zeroizing::new(verbarelay_protocol::frames::pcm_to_bytes(pcm));
+        let json = Zeroizing::new(serde_json::to_vec(&request).expect("requests serialize"));
         write_frame_async(&self.stdin, KIND_JSON, &json)
             .await
             .map_err(|_| WorkerError::Crashed)?;
-        write_frame_async(&self.stdin, KIND_PCM, &bytes)
-            .await
-            .map_err(|_| WorkerError::Crashed)?;
-        drop(bytes);
 
-        let mut segments = Vec::new();
         let mut cancel_sent = false;
         loop {
-            let event = tokio::select! {
-                event = read_event(&mut self.stdout) => event?,
-                () = cancel.cancelled(), if !cancel_sent => {
-                    cancel_sent = true;
-                    let json = serde_json::to_vec(&WorkerRequest::Cancel).expect("requests serialize");
-                    write_frame_async(&self.stdin, KIND_JSON, &json).await.map_err(|_| WorkerError::Crashed)?;
-                    continue;
+            let message = {
+                let read = read_message(&mut self.stdout);
+                tokio::pin!(read);
+                loop {
+                    tokio::select! {
+                        message = &mut read => break message?,
+                        () = cancel.cancelled(), if !cancel_sent => {
+                            cancel_sent = true;
+                            let json = serde_json::to_vec(&WorkerRequest::Cancel).expect("requests serialize");
+                            write_frame_async(&self.stdin, KIND_JSON, &json).await.map_err(|_| WorkerError::Crashed)?;
+                        }
+                    }
                 }
             };
-            match event {
-                WorkerEvent::Segment { start_ms, end_ms, text } => {
-                    let segment = Segment { start_ms, end_ms, text };
-                    on_segment(segment.clone());
-                    segments.push(segment);
+            match message {
+                WorkerMessage::Audio(rate, pcm) if !cancel_sent => on_audio(rate, &pcm),
+                WorkerMessage::Event(WorkerEvent::Done { .. } | WorkerEvent::Error { .. }) if cancel_sent => {
+                    return Err(WorkerError::Cancelled);
                 }
-                WorkerEvent::Done {
-                    language,
-                    processing_ms,
-                } => {
-                    if cancel_sent {
-                        return Err(WorkerError::Cancelled);
-                    }
-                    return Ok(WorkerOutput {
-                        language,
-                        processing_ms,
-                        segments,
-                    });
-                }
-                WorkerEvent::Error { message } => {
-                    return Err(if cancel_sent {
-                        WorkerError::Cancelled
-                    } else {
-                        WorkerError::Failed(message)
-                    });
-                }
-                WorkerEvent::Ready { .. } => {}
+                WorkerMessage::Event(WorkerEvent::Done { processing_ms }) => return Ok(processing_ms),
+                WorkerMessage::Event(WorkerEvent::Error { message }) => return Err(WorkerError::Failed(message)),
+                WorkerMessage::Event(WorkerEvent::Ready { .. }) | WorkerMessage::Audio(..) => {}
             }
         }
     }

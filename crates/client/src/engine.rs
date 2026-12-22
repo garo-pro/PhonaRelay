@@ -1,4 +1,4 @@
-//! Runtime binding of the native engine library (`vr_engine`).
+//! Runtime binding of the native engine library (`pr_engine`).
 //!
 //! The library is loaded with `libloading` instead of being linked, so the client
 //! starts and reports a clear error when native files are missing, and so a
@@ -10,40 +10,41 @@ use std::sync::atomic::AtomicI32;
 
 use anyhow::{Context, bail};
 use libloading::{Library, Symbol};
-use serde::Deserialize;
-use verbarelay_protocol::messages::Backend;
+use phonarelay_protocol::messages::Backend;
+use phonarelay_protocol::speech::SpeechOptions;
+use serde::{Deserialize, Serialize};
 
-/// Must match VR_ENGINE_ABI_VERSION in engine/include/vr_engine.h.
+/// Must match PR_ENGINE_ABI_VERSION in engine/include/pr_engine.h.
 const ABI_VERSION: c_int = 1;
 
 #[cfg(windows)]
-const LIBRARY_NAME: &str = "vr_engine.dll";
+const LIBRARY_NAME: &str = "pr_engine.dll";
 #[cfg(target_os = "macos")]
-const LIBRARY_NAME: &str = "libvr_engine.dylib";
+const LIBRARY_NAME: &str = "libpr_engine.dylib";
 #[cfg(all(unix, not(target_os = "macos")))]
-const LIBRARY_NAME: &str = "libvr_engine.so";
+const LIBRARY_NAME: &str = "libpr_engine.so";
 
-type SegmentCallback = unsafe extern "C" fn(*mut c_void, i64, i64, *const c_char);
+/// Pronunciation data of espeak-ng, installed next to the library.
+const ESPEAK_DATA: &str = "espeak-ng-data";
 
-/// A device registered by a ggml backend.
-#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+type AudioCallback = unsafe extern "C" fn(*mut c_void, *const i16, i64, i32);
+
+/// A GPU that DirectML can use.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EngineDevice {
     pub index: u32,
     pub name: String,
-    pub description: String,
-    /// "CPU", "Vulkan", "CUDA", ...
-    pub backend: String,
-    /// "cpu", "gpu", "igpu", "accel"
-    #[serde(rename = "type")]
-    pub kind: String,
+    pub integrated: bool,
     pub memory_total: u64,
-    pub memory_free: u64,
 }
 
-impl EngineDevice {
-    pub fn is_gpu(&self) -> bool {
-        self.kind == "gpu" || self.kind == "igpu"
-    }
+/// Mirrors `pr_speak_options`.
+#[repr(C)]
+struct RawOptions {
+    speaker: i32,
+    length_scale: f32,
+    noise_scale: f32,
+    noise_w_scale: f32,
 }
 
 /// The loaded engine library.
@@ -52,10 +53,10 @@ pub struct Engine {
     dir: PathBuf,
 }
 
-/// A loaded model.
-pub struct Model<'a> {
+/// A loaded voice.
+pub struct Voice<'a> {
     engine: &'a Engine,
-    ctx: *mut c_void,
+    ptr: *mut c_void,
 }
 
 fn error_buffer() -> Vec<u8> {
@@ -67,20 +68,21 @@ fn buffer_to_string(buf: &[u8]) -> String {
     String::from_utf8_lossy(&buf[..end]).into_owned()
 }
 
-impl Engine {
-    /// Path of the engine library inside an installation directory.
-    pub fn library_path(dir: &Path) -> PathBuf {
-        dir.join(LIBRARY_NAME)
-    }
+fn path_to_c(path: &Path) -> anyhow::Result<CString> {
+    Ok(CString::new(path.to_string_lossy().as_bytes())?)
+}
 
-    /// Loads the engine from `dir` and registers every backend module found there.
+impl Engine {
+    /// Loads the engine from `dir`.
     pub fn load(dir: &Path) -> anyhow::Result<Self> {
-        let path = Self::library_path(dir);
-        if !path.exists() {
-            bail!(
-                "the native engine is missing ({}); reinstall the client",
-                path.display()
-            );
+        let path = dir.join(LIBRARY_NAME);
+        for needed in [path.clone(), dir.join(ESPEAK_DATA)] {
+            if !needed.exists() {
+                bail!(
+                    "the native engine is incomplete ({} is missing); reinstall the client",
+                    needed.display()
+                );
+            }
         }
         #[cfg(windows)]
         set_dll_directory(dir);
@@ -90,16 +92,9 @@ impl Engine {
             lib,
             dir: dir.to_path_buf(),
         };
-        let abi = unsafe { engine.symbol::<unsafe extern "C" fn() -> c_int>(b"vr_engine_abi_version\0")?() };
+        let abi = unsafe { engine.symbol::<unsafe extern "C" fn() -> c_int>(b"pr_engine_abi_version\0")?() };
         if abi != ABI_VERSION {
             bail!("native engine ABI {abi} does not match the client (expected {ABI_VERSION}); reinstall the client");
-        }
-        let dir_c = CString::new(dir.to_string_lossy().as_bytes())?;
-        let count = unsafe {
-            engine.symbol::<unsafe extern "C" fn(*const c_char) -> c_int>(b"vr_engine_load_backends\0")?(dir_c.as_ptr())
-        };
-        if count <= 0 {
-            bail!("no compute backend could be loaded from {}", engine.dir.display());
         }
         Ok(engine)
     }
@@ -114,108 +109,124 @@ impl Engine {
         })
     }
 
-    pub fn whisper_version(&self) -> String {
+    pub fn piper_version(&self) -> String {
         unsafe {
-            match self.symbol::<unsafe extern "C" fn() -> *const c_char>(b"vr_engine_whisper_version\0") {
+            match self.symbol::<unsafe extern "C" fn() -> *const c_char>(b"pr_engine_piper_version\0") {
                 Ok(f) => CStr::from_ptr(f()).to_string_lossy().into_owned(),
                 Err(_) => "unknown".into(),
             }
         }
     }
 
-    /// All devices the loaded backends registered.
+    /// The GPUs the engine can use.
     pub fn devices(&self) -> anyhow::Result<Vec<EngineDevice>> {
         let list =
-            unsafe { self.symbol::<unsafe extern "C" fn(*mut c_char, c_int) -> c_int>(b"vr_engine_list_devices\0")? };
+            unsafe { self.symbol::<unsafe extern "C" fn(*mut c_char, c_int) -> c_int>(b"pr_engine_list_devices\0")? };
         let needed = unsafe { list(std::ptr::null_mut(), 0) };
         let mut buf = vec![0u8; usize::try_from(needed).unwrap_or(0) + 1];
         unsafe { list(buf.as_mut_ptr().cast(), buf.len() as c_int) };
         Ok(serde_json::from_str(&buffer_to_string(&buf))?)
     }
 
-    /// Loads a model on the given backend.
-    pub fn load_model(&self, model_path: &Path, backend: Backend) -> anyhow::Result<Model<'_>> {
-        type Init = unsafe extern "C" fn(*const c_char, *const c_char, c_int, *mut c_char, c_int) -> *mut c_void;
-        let init = unsafe { self.symbol::<Init>(b"vr_engine_init\0")? };
-        let path_c = CString::new(model_path.to_string_lossy().as_bytes())?;
+    /// Loads a voice. `device` only matters for GPU backends, `threads` (0 = automatic) for the CPU.
+    pub fn load_voice(
+        &self,
+        model: &Path,
+        config: &Path,
+        backend: Backend,
+        device: u32,
+        threads: u32,
+    ) -> anyhow::Result<Voice<'_>> {
+        type Load = unsafe extern "C" fn(
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            c_int,
+            c_int,
+            *mut c_char,
+            c_int,
+        ) -> *mut c_void;
+        let load = unsafe { self.symbol::<Load>(b"pr_engine_load_voice\0")? };
+        let model_c = path_to_c(model)?;
+        let config_c = path_to_c(config)?;
+        let espeak_c = path_to_c(&self.dir.join(ESPEAK_DATA))?;
         let backend_c = CString::new(backend.as_str())?;
+        let threads = if threads == 0 { default_threads() } else { threads };
         let mut err = error_buffer();
-        // Flash attention speeds up GPUs; whisper.cpp ignores it where unsupported.
-        let flash_attn = c_int::from(backend != Backend::Cpu);
-        let ctx = unsafe {
-            init(
-                path_c.as_ptr(),
+        let ptr = unsafe {
+            load(
+                model_c.as_ptr(),
+                config_c.as_ptr(),
+                espeak_c.as_ptr(),
                 backend_c.as_ptr(),
-                flash_attn,
+                device as c_int,
+                threads as c_int,
                 err.as_mut_ptr().cast(),
                 err.len() as c_int,
             )
         };
-        if ctx.is_null() {
-            bail!("{}", buffer_to_string(&err));
+        if ptr.is_null() {
+            bail!("loading the voice failed: {}", buffer_to_string(&err));
         }
-        Ok(Model { engine: self, ctx })
+        Ok(Voice { engine: self, ptr })
     }
 }
 
-/// Collects segments from the C callback.
+/// Collects audio from the C callback.
 struct CallbackState<'f> {
-    on_segment: &'f mut dyn FnMut(u64, u64, String),
+    on_audio: &'f mut dyn FnMut(u32, &[i16]),
 }
 
-unsafe extern "C" fn segment_trampoline(user: *mut c_void, t0: i64, t1: i64, text: *const c_char) {
-    // SAFETY: `user` is the CallbackState passed to vr_engine_transcribe, valid for the call.
+unsafe extern "C" fn audio_trampoline(user: *mut c_void, samples: *const i16, count: i64, sample_rate: i32) {
+    // SAFETY: `user` is the CallbackState passed to pr_engine_speak, valid for the call.
     let state = unsafe { &mut *user.cast::<CallbackState<'_>>() };
-    let text = if text.is_null() {
-        String::new()
-    } else {
-        unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned()
+    let (Ok(count), Ok(rate)) = (usize::try_from(count), u32::try_from(sample_rate)) else {
+        return;
     };
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        (state.on_segment)(t0.max(0) as u64, t1.max(0) as u64, text);
-    }));
+    if samples.is_null() {
+        return;
+    }
+    // SAFETY: the engine passes `count` valid samples for the duration of the callback.
+    let pcm = unsafe { std::slice::from_raw_parts(samples, count) };
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (state.on_audio)(rate, pcm)));
 }
 
-impl Model<'_> {
-    /// Transcribes 16 kHz mono samples. Segments are reported as they are produced.
-    /// Returns the detected language.
-    pub fn transcribe(
+impl Voice<'_> {
+    /// Speaks `text`. Audio is reported sentence by sentence with its sample rate.
+    pub fn speak(
         &self,
-        samples: &[f32],
-        language: Option<&str>,
-        translate: bool,
-        threads: u32,
+        text: &str,
+        options: &SpeechOptions,
         abort: &AtomicI32,
-        on_segment: &mut dyn FnMut(u64, u64, String),
-    ) -> anyhow::Result<String> {
-        type Transcribe = unsafe extern "C" fn(
+        on_audio: &mut dyn FnMut(u32, &[i16]),
+    ) -> anyhow::Result<()> {
+        type Speak = unsafe extern "C" fn(
             *mut c_void,
-            *const f32,
-            c_int,
             *const c_char,
-            c_int,
-            c_int,
-            Option<SegmentCallback>,
+            *const RawOptions,
+            Option<AudioCallback>,
             *mut c_void,
             *const AtomicI32,
             *mut c_char,
             c_int,
         ) -> c_int;
-        let transcribe = unsafe { self.engine.symbol::<Transcribe>(b"vr_engine_transcribe\0")? };
-        let language_c = CString::new(language.unwrap_or("auto"))?;
-        let mut state = CallbackState { on_segment };
+        let speak = unsafe { self.engine.symbol::<Speak>(b"pr_engine_speak\0")? };
+        let text_c = CString::new(text.replace('\0', " "))?;
+        let raw = RawOptions {
+            speaker: options.speaker.and_then(|s| i32::try_from(s).ok()).unwrap_or(0),
+            length_scale: options.length_scale.unwrap_or(1.0),
+            noise_scale: options.noise_scale.unwrap_or(-1.0),
+            noise_w_scale: options.noise_w_scale.unwrap_or(-1.0),
+        };
+        let mut state = CallbackState { on_audio };
         let mut err = error_buffer();
-        let n = c_int::try_from(samples.len()).context("audio is too long for one run")?;
-        let threads = if threads == 0 { default_threads() } else { threads };
         let rc = unsafe {
-            transcribe(
-                self.ctx,
-                samples.as_ptr(),
-                n,
-                language_c.as_ptr(),
-                c_int::from(translate),
-                threads as c_int,
-                Some(segment_trampoline),
+            speak(
+                self.ptr,
+                text_c.as_ptr(),
+                &raw,
+                Some(audio_trampoline),
                 (&mut state as *mut CallbackState<'_>).cast(),
                 abort as *const AtomicI32,
                 err.as_mut_ptr().cast(),
@@ -225,33 +236,29 @@ impl Model<'_> {
         if rc != 0 {
             bail!("{}", buffer_to_string(&err));
         }
-        let lang = unsafe {
-            self.engine
-                .symbol::<unsafe extern "C" fn(*mut c_void) -> *const c_char>(b"vr_engine_last_language\0")?
-        };
-        Ok(unsafe { CStr::from_ptr(lang(self.ctx)) }.to_string_lossy().into_owned())
+        Ok(())
     }
 }
 
-impl Drop for Model<'_> {
+impl Drop for Voice<'_> {
     fn drop(&mut self) {
         if let Ok(free) = unsafe {
             self.engine
-                .symbol::<unsafe extern "C" fn(*mut c_void)>(b"vr_engine_free\0")
+                .symbol::<unsafe extern "C" fn(*mut c_void)>(b"pr_engine_free_voice\0")
         } {
-            unsafe { free(self.ctx) };
+            unsafe { free(self.ptr) };
         }
     }
 }
 
-/// Whisper scales up to about eight threads; more rarely helps.
+/// Piper scales up to about eight threads; more rarely helps.
 pub fn default_threads() -> u32 {
     std::thread::available_parallelism()
         .map_or(4, |n| n.get() as u32)
         .clamp(1, 8)
 }
 
-/// Lets Windows find dependent DLLs (CUDA runtime, cuBLAS) next to the executable.
+/// Lets Windows find dependent DLLs (onnxruntime) next to the executable.
 #[cfg(windows)]
 fn set_dll_directory(dir: &Path) {
     use std::os::windows::ffi::OsStrExt;

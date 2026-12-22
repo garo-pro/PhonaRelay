@@ -79,7 +79,7 @@ fn output(tone: Tone) {
 
     const PLAYERS: &[(&str, &[&str])] = &[("pw-play", &[]), ("paplay", &[]), ("aplay", &["-q"]), ("afplay", &[])];
 
-    let path = std::env::temp_dir().join(format!("verbarelay-{}-{}.wav", std::process::id(), tone.name()));
+    let path = std::env::temp_dir().join(format!("phonarelay-{}-{}.wav", std::process::id(), tone.name()));
     if let Err(e) = std::fs::write(&path, wav(&render(tone))) {
         debug!(tone = tone.name(), "writing the tone failed: {e}");
         return;
@@ -414,11 +414,11 @@ mod tests {
         }
     }
 
-    /// Writes every tone to `$VR_TONE_PREVIEW_DIR` for listening.
+    /// Writes every tone to `$PR_TONE_PREVIEW_DIR` for listening.
     #[test]
     #[ignore]
     fn write_previews() {
-        let dir = std::path::PathBuf::from(std::env::var("VR_TONE_PREVIEW_DIR").unwrap());
+        let dir = std::path::PathBuf::from(std::env::var("PR_TONE_PREVIEW_DIR").unwrap());
         std::fs::create_dir_all(&dir).unwrap();
         for (i, tone) in Tone::ALL.into_iter().enumerate() {
             let path = dir.join(format!("{}-{}.wav", i + 1, tone.name()));

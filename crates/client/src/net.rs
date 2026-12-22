@@ -10,7 +10,7 @@ use crate::config::ClientConfig;
 
 /// User agent of all requests.
 pub fn user_agent() -> String {
-    format!("verbarelay-client/{}", env!("CARGO_PKG_VERSION"))
+    format!("phonarelay-client/{}", env!("CARGO_PKG_VERSION"))
 }
 
 /// Builds the TLS configuration: public web roots plus an optional private CA.
@@ -35,14 +35,20 @@ pub fn tls_config(extra_ca: Option<&std::path::Path>) -> anyhow::Result<Arc<TlsC
     Ok(Arc::new(config))
 }
 
-/// An HTTP client for talking to the VerbaRelay server.
+/// An HTTP client for talking to the PhonaRelay server.
 pub fn server_client(config: &ClientConfig) -> anyhow::Result<reqwest::Client> {
     http_client(Some(config), Duration::from_secs(30))
 }
 
-/// An HTTP client for public downloads (models, updates). No overall timeout.
+/// An HTTP client for downloading voices from the PhonaRelay server. No overall
+/// timeout, but a stalled connection ends.
+pub fn server_download_client(config: &ClientConfig) -> anyhow::Result<reqwest::Client> {
+    http_client(Some(config), Duration::ZERO)
+}
+
+/// An HTTP client for public downloads (updates). No overall timeout.
 pub fn download_client() -> anyhow::Result<reqwest::Client> {
-    http_client(None, Duration::from_secs(0))
+    http_client(None, Duration::ZERO)
 }
 
 fn http_client(config: Option<&ClientConfig>, timeout: Duration) -> anyhow::Result<reqwest::Client> {
@@ -51,6 +57,7 @@ fn http_client(config: Option<&ClientConfig>, timeout: Duration) -> anyhow::Resu
         .user_agent(user_agent())
         .use_preconfigured_tls((*tls).clone())
         .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(120))
         .https_only(!config.is_some_and(|c| c.allow_insecure));
     if !timeout.is_zero() {
         builder = builder.timeout(timeout);

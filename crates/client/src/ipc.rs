@@ -36,7 +36,9 @@ pub struct AgentStatus {
     pub connected: bool,
     pub backend: String,
     pub accelerator: String,
-    pub model: Option<String>,
+    /// Voices of the server, and how many of them are downloaded.
+    pub voices_total: usize,
+    pub voices_ready: usize,
     pub score: Option<f64>,
     pub working: bool,
     pub jobs_done: u64,

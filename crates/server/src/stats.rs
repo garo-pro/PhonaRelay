@@ -16,9 +16,8 @@ pub struct JobStats {
     pub override_rejected: i64,
     pub audio_minutes_total: f64,
     pub audio_minutes_avg: f64,
-    pub words_total: i64,
-    pub words_avg: f64,
-    pub words_per_audio_minute: f64,
+    pub chars_total: i64,
+    pub chars_avg: f64,
     pub queue_ms_avg: f64,
     pub total_ms_avg: f64,
     pub split_jobs: i64,
@@ -31,9 +30,8 @@ pub struct PartStats {
     pub offer_timeouts: i64,
     /// Time peers needed to answer an offer.
     pub offer_ms_avg: f64,
-    pub transfer_ms_avg: f64,
     pub processing_ms_avg: f64,
-    pub first_segment_ms_avg: f64,
+    pub first_audio_ms_avg: f64,
     /// Audio length divided by processing time.
     pub realtime_factor_avg: f64,
 }
@@ -83,9 +81,9 @@ pub fn collect(db: &Db, days: u32) -> anyhow::Result<Report> {
                     COALESCE(SUM(status = 'failed'), 0),
                     COALESCE(SUM(override_rejected), 0),
                     COALESCE(SUM(audio_ms), 0) / 60000.0,
-                    COALESCE(AVG(audio_ms), 0) / 60000.0,
-                    COALESCE(SUM(words), 0),
-                    COALESCE(AVG(words), 0),
+                    COALESCE(AVG(CASE WHEN status = 'done' THEN audio_ms END), 0) / 60000.0,
+                    COALESCE(SUM(text_chars), 0),
+                    COALESCE(AVG(text_chars), 0),
                     COALESCE(AVG(queue_ms), 0),
                     COALESCE(AVG(total_ms), 0),
                     COALESCE(SUM(parts > 1), 0)
@@ -99,9 +97,8 @@ pub fn collect(db: &Db, days: u32) -> anyhow::Result<Report> {
                     override_rejected: r.get(3)?,
                     audio_minutes_total: r.get(4)?,
                     audio_minutes_avg: r.get(5)?,
-                    words_total: r.get(6)?,
-                    words_avg: r.get(7)?,
-                    words_per_audio_minute: 0.0,
+                    chars_total: r.get(6)?,
+                    chars_avg: r.get(7)?,
                     queue_ms_avg: r.get(8)?,
                     total_ms_avg: r.get(9)?,
                     split_jobs: r.get(10)?,
@@ -109,24 +106,14 @@ pub fn collect(db: &Db, days: u32) -> anyhow::Result<Report> {
             },
         )
     })?;
-    let jobs = JobStats {
-        words_per_audio_minute: if jobs.audio_minutes_total > 0.0 {
-            jobs.words_total as f64 / jobs.audio_minutes_total
-        } else {
-            0.0
-        },
-        ..jobs
-    };
-
     let parts = db.with_conn(|c| {
         c.query_row(
             "SELECT COUNT(*),
                     COALESCE(SUM(status = 'declined'), 0),
                     COALESCE(SUM(status = 'offer_timeout'), 0),
                     COALESCE(AVG(offer_ms), 0),
-                    COALESCE(AVG(transfer_ms), 0),
                     COALESCE(AVG(CASE WHEN status = 'done' THEN processing_ms END), 0),
-                    COALESCE(AVG(first_segment_ms), 0),
+                    COALESCE(AVG(first_audio_ms), 0),
                     COALESCE(AVG(CASE WHEN status = 'done' AND processing_ms > 0 THEN audio_ms * 1.0 / processing_ms END), 0)
              FROM job_parts WHERE created_at >= ?1",
             params![start],
@@ -136,10 +123,9 @@ pub fn collect(db: &Db, days: u32) -> anyhow::Result<Report> {
                     declined: r.get(1)?,
                     offer_timeouts: r.get(2)?,
                     offer_ms_avg: r.get(3)?,
-                    transfer_ms_avg: r.get(4)?,
-                    processing_ms_avg: r.get(5)?,
-                    first_segment_ms_avg: r.get(6)?,
-                    realtime_factor_avg: r.get(7)?,
+                    processing_ms_avg: r.get(4)?,
+                    first_audio_ms_avg: r.get(5)?,
+                    realtime_factor_avg: r.get(6)?,
                 })
             },
         )
@@ -217,14 +203,14 @@ pub fn render(report: &Report) -> String {
     out.push_str("Jobs\n");
     out.push_str(&format!("  Total: {} (done {}, failed {})\n", j.jobs, j.done, j.failed));
     out.push_str(&format!("  Split across several peers: {}\n", j.split_jobs));
-    out.push_str(&format!("  Model override rejected: {}\n", j.override_rejected));
+    out.push_str(&format!("  Voice override rejected: {}\n", j.override_rejected));
     out.push_str(&format!(
-        "  Audio transcribed: {:.1} minutes (average {:.1} minutes per job)\n",
+        "  Speech produced: {:.1} minutes (average {:.1} minutes per job)\n",
         j.audio_minutes_total, j.audio_minutes_avg
     ));
     out.push_str(&format!(
-        "  Words: {} (average {:.0} per job, {:.0} per audio minute)\n",
-        j.words_total, j.words_avg, j.words_per_audio_minute
+        "  Characters: {} (average {:.0} per job)\n",
+        j.chars_total, j.chars_avg
     ));
     out.push_str(&format!("  Average wait for a peer: {}\n", secs(j.queue_ms_avg)));
     out.push_str(&format!("  Average total time per job: {}\n\n", secs(j.total_ms_avg)));
@@ -235,11 +221,10 @@ pub fn render(report: &Report) -> String {
         p.attempts, p.declined, p.offer_timeouts
     ));
     out.push_str(&format!("  Average offer response time: {:.0} ms\n", p.offer_ms_avg));
-    out.push_str(&format!("  Average audio transfer time: {:.0} ms\n", p.transfer_ms_avg));
     out.push_str(&format!("  Average processing time: {}\n", secs(p.processing_ms_avg)));
     out.push_str(&format!(
-        "  Average time to first segment: {}\n",
-        secs(p.first_segment_ms_avg)
+        "  Average time to first audio: {:.0} ms\n",
+        p.first_audio_ms_avg
     ));
     out.push_str(&format!(
         "  Average speed: {:.1} times real time\n\n",
@@ -258,7 +243,7 @@ pub fn render(report: &Report) -> String {
         ));
         out.push_str(&format!("    Device: {} via {}\n", peer.accelerator, peer.backend));
         out.push_str(&format!(
-            "    Transcription score: {}\n",
+            "    Speech score: {}\n",
             peer.score
                 .map_or_else(|| "not measured yet".into(), |s| format!("{s:.1}"))
         ));
@@ -308,10 +293,10 @@ mod tests {
             api_token_id: Uuid::new_v4(),
             created_at: now(),
             status: "done",
-            model: Some("tiny".into()),
-            language: Some("de".into()),
+            voice: "tiny".into(),
+            language: "de_DE".into(),
+            text_chars: 1_800,
             audio_ms: 120_000,
-            words: Some(300),
             parts: 1,
             queue_ms: Some(100),
             total_ms: 9_000,
@@ -324,21 +309,21 @@ mod tests {
             job_id: job,
             peer_id: Some(peer),
             status: "done",
+            text_chars: 1_800,
             audio_ms: 120_000,
             offer_ms: Some(12),
-            transfer_ms: Some(40),
             processing_ms: Some(8_000),
-            first_segment_ms: Some(900),
+            first_audio_ms: Some(900),
             error: None,
         })
         .unwrap();
 
         let report = collect(&db, 7).unwrap();
         assert_eq!(report.jobs.done, 1);
-        assert!((report.jobs.words_per_audio_minute - 150.0).abs() < 0.01);
+        assert_eq!(report.jobs.chars_total, 1_800);
         assert!((report.parts.realtime_factor_avg - 15.0).abs() < 0.01);
         assert_eq!(report.peers[0].parts_done, 1);
         let text = render(&report);
-        assert!(text.contains("Transcription score: 12.5"));
+        assert!(text.contains("Speech score: 12.5"));
     }
 }

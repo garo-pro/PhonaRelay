@@ -1,7 +1,7 @@
 //! Logging to stdout and daily rotated files.
 //!
 //! Tokens are never logged in full (see `auth::redact`), and neither audio nor
-//! transcript text is ever written to the log.
+//! text of a job is ever written to the log.
 
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;

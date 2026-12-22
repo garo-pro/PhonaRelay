@@ -1,15 +1,25 @@
 //! The background peer: keeps the connection to the server and does the work.
 //!
 //! One job at a time: while a job (or a benchmark) runs, offers are declined
-//! with "busy". Audio arrives encrypted for this device only, is decrypted into
-//! memory, handed to the worker process and wiped afterwards. Live segments and
-//! the final result go back encrypted with the job's result key.
+//! with "busy". Text arrives encrypted for this device only, is decrypted into
+//! memory and handed to the worker process. The speech goes back sentence by
+//! sentence, encrypted with the job's audio key. Voices come from the server and
+//! are downloaded in the background.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use futures_util::{SinkExt, StreamExt};
+use phonarelay_protocol::PROTOCOL_VERSION;
+use phonarelay_protocol::crypto::{self, PeerKeypair, SessionKeys};
+use phonarelay_protocol::frames::{AUDIO_CHUNK_SIZE, AudioChunk, pcm_to_bytes};
+use phonarelay_protocol::messages::{
+    Backend, BenchmarkRequest, BenchmarkResult, DECLINE_BUSY, DECLINE_VOICE_MISSING, PeerMessage, ServerMessage,
+    decode_sealed, encode_sealed,
+};
+use phonarelay_protocol::speech::{SpeechResult, SpeechTask};
+use phonarelay_protocol::voices::VoiceSpec;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
@@ -18,24 +28,15 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
-use verbarelay_protocol::PROTOCOL_VERSION;
-use verbarelay_protocol::crypto::{self, PeerKeypair, SessionKeys};
-use verbarelay_protocol::frames::{AudioChunk, bytes_to_pcm};
-use verbarelay_protocol::messages::{
-    Backend, BenchmarkResult, DECLINE_BUSY, DECLINE_MODEL_MISSING, ModelPolicy, PeerMessage, ServerMessage,
-    encode_sealed,
-};
-use verbarelay_protocol::models::ModelSpec;
-use verbarelay_protocol::transcript::TranscriptResult;
 use zeroize::Zeroizing;
 
 use crate::config::{ClientConfig, Paths, UpdateSettings};
 use crate::engine::EngineDevice;
 use crate::ipc::{self, SharedStatus};
-use crate::models::ModelStore;
 use crate::tones::{self, Tone};
 use crate::updater::StagedUpdate;
-use crate::worker::{WorkerError, WorkerHandle};
+use crate::voices::{self, SyncEvent, VoiceServer, VoiceStore};
+use crate::worker::{Compute, WorkerError, WorkerHandle};
 
 /// Why the agent stopped.
 #[derive(Debug)]
@@ -67,35 +68,23 @@ enum Internal {
         worker_failed: bool,
         succeeded: bool,
     },
-    ModelReady(String),
-    ModelFailed(String),
-    BenchmarkDone(anyhow::Result<BenchmarkResult>),
+    BenchmarkDone(BenchmarkRequest, anyhow::Result<BenchmarkResult>),
 }
 
-/// Decrypted audio and the job's keys, handed from the connection to the job task.
-type AudioDelivery = (Zeroizing<Vec<i16>>, Arc<SessionKeys>);
+/// Decrypted text and the job's keys, handed from the connection to the job task.
+type TextDelivery = (SpeechTask, SessionKeys);
 
 struct CurrentJob {
     id: Uuid,
     cancel: CancellationToken,
-    audio_tx: Option<oneshot::Sender<AudioDelivery>>,
-    assembly: Option<AudioAssembly>,
-}
-
-struct AudioAssembly {
-    keys: Arc<SessionKeys>,
-    chunk_count: u32,
-    sample_count: u64,
-    next_seq: u32,
-    buffer: Zeroizing<Vec<u8>>,
+    text_tx: Option<oneshot::Sender<TextDelivery>>,
 }
 
 pub struct Agent {
     paths: Paths,
     config: ClientConfig,
     keys: PeerKeypair,
-    store: ModelStore,
-    http: reqwest::Client,
+    store: VoiceStore,
     status: SharedStatus,
     worker: Arc<Mutex<Option<WorkerHandle>>>,
     devices: Vec<EngineDevice>,
@@ -117,8 +106,7 @@ impl Agent {
     ) -> anyhow::Result<Self> {
         let keys = paths.load_or_create_keypair()?;
         Ok(Self {
-            store: ModelStore::new(paths.models_dir.clone()),
-            http: crate::net::download_client()?,
+            store: VoiceStore::new(paths.voices_dir.clone()),
             paths,
             config,
             keys,
@@ -139,12 +127,6 @@ impl Agent {
 
     /// Runs until the agent has to stop. Reconnects with backoff.
     pub async fn run(mut self) -> AgentExit {
-        if self.config.backend == Backend::Cuda && !crate::packages::cuda_installed(&self.paths.install_dir) {
-            info!("the CUDA package is missing; installing it");
-            if let Err(e) = crate::packages::install_cuda(&self.paths.install_dir, &self.paths.data_dir).await {
-                warn!("installing the CUDA package failed: {e:#}");
-            }
-        }
         self.devices = crate::worker::detect_devices().await.unwrap_or_else(|e| {
             warn!("device detection failed: {e:#}");
             Vec::new()
@@ -211,6 +193,7 @@ impl Agent {
                     let reconnect = new.server_url != self.config.server_url
                         || new.backend != self.config.backend
                         || new.device_name != self.config.device_name
+                        || new.preload_voices != self.config.preload_voices
                         || new.credentials.as_ref().map(|c| &c.token)
                             != self.config.credentials.as_ref().map(|c| &c.token);
                     let _ = self.settings_tx.send(new.updates.clone());
@@ -238,38 +221,49 @@ impl Agent {
         }
     }
 
-    fn model_names(&self, policy: &ModelPolicy) -> Vec<String> {
-        self.store.available(&policy.allowed)
-    }
-
-    /// The model this device uses when the server does not dictate one.
-    fn own_model(&self, policy: &ModelPolicy) -> Option<ModelSpec> {
-        policy
-            .allowed
-            .iter()
-            .find(|m| m.name == self.config.model)
-            .cloned()
-            .or_else(|| verbarelay_protocol::models::find(&self.config.model))
-    }
-
-    fn start_download(&self, spec: ModelSpec, internal: &mpsc::UnboundedSender<Internal>) {
-        if self.store.has(&spec) || !self.store.claim(&spec.name) {
-            return;
+    fn compute(&self) -> Compute {
+        Compute {
+            backend: self.config.backend,
+            device: crate::detect::best_gpu(&self.devices).map_or(0, |d| d.index),
+            threads: self.config.threads,
         }
-        info!(model = %spec.name, size_mb = spec.size / 1_000_000, "downloading model");
-        let store = self.store.clone();
-        let client = self.http.clone();
-        let internal = internal.clone();
-        tokio::spawn(async move {
-            match store.download_claimed(&client, &spec).await {
-                Ok(_) => {
-                    let _ = internal.send(Internal::ModelReady(spec.name));
-                }
-                Err(e) => {
-                    warn!(model = %spec.name, "model download failed: {e:#}");
-                    let _ = internal.send(Internal::ModelFailed(spec.name));
-                }
-            }
+    }
+
+    /// Takes over the server's list of voices: deletes what is gone and queues
+    /// the missing ones, the benchmark voice first.
+    fn update_voices(
+        &self,
+        offered: &[VoiceSpec],
+        benchmark: Option<&BenchmarkRequest>,
+        wanted: &watch::Sender<Vec<VoiceSpec>>,
+    ) {
+        // An empty list is more likely a server problem than a reason to delete everything.
+        if !offered.is_empty() {
+            self.store.prune(offered);
+        }
+        let mut list: Vec<VoiceSpec> = benchmark.map(|b| b.voice.clone()).into_iter().collect();
+        if self.config.preload_voices {
+            list.extend(
+                offered
+                    .iter()
+                    .filter(|v| !list.contains(v))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            );
+        } else {
+            // Keep what was asked for before, as long as the server still has it.
+            let earlier = wanted.borrow().clone();
+            list.extend(earlier.into_iter().filter(|v| offered.contains(v)));
+        }
+        wanted.send_replace(list);
+        self.count_voices(offered);
+    }
+
+    fn count_voices(&self, offered: &[VoiceSpec]) {
+        let ready = self.store.available(offered).len();
+        self.set_status(|s| {
+            s.voices_total = offered.len();
+            s.voices_ready = ready;
         });
     }
 
@@ -322,7 +316,8 @@ impl Agent {
             protocol_version: PROTOCOL_VERSION,
             client_version: env!("CARGO_PKG_VERSION").to_string(),
             device,
-            models: self.store.available(&[]),
+            // The server's list is not known yet; the real report follows the welcome.
+            voices: Vec::new(),
             busy: false,
         };
         if sink.send(json_message(&hello)).await.is_err() {
@@ -338,7 +333,7 @@ impl Agent {
         let Some(ServerMessage::Welcome {
             peer_id,
             server_version,
-            policy,
+            voices: mut offered,
             benchmark,
         }) = welcome
         else {
@@ -355,7 +350,6 @@ impl Agent {
             s.backend = backend;
             s.accelerator = accelerator;
             s.last_error = None;
-            s.model = policy.enforced.as_ref().map(|m| m.name.clone());
         });
 
         // Outgoing messages go through one channel so job tasks can send too.
@@ -371,35 +365,36 @@ impl Agent {
         });
 
         let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<Internal>();
-        let mut policy = policy;
         let mut current: Option<CurrentJob> = None;
         let mut benchmarking = false;
         let mut pending_benchmark = benchmark;
 
-        // Make sure the model is (being) downloaded.
-        let needed = policy.enforced.clone().or_else(|| self.own_model(&policy));
-        if let Some(spec) = needed {
-            self.start_download(spec, &internal_tx);
-        }
+        // Voices are downloaded one after another while the connection lasts.
+        let voice_server = match VoiceServer::new(&self.config) {
+            Ok(s) => s,
+            Err(e) => return SessionEnd::Disconnected(format!("{e:#}")),
+        };
+        let (wanted_tx, wanted_rx) = watch::channel(Vec::new());
+        let (sync_tx, mut sync_rx) = mpsc::unbounded_channel::<SyncEvent>();
+        tokio::spawn(voices::sync(self.store.clone(), voice_server, wanted_rx, sync_tx));
+        self.update_voices(&offered, pending_benchmark.as_ref(), &wanted_tx);
+        let report_voices = |store: &VoiceStore, offered: &[VoiceSpec]| {
+            let _ = out_tx.send(json_message(&PeerMessage::Voices {
+                voices: store.available(offered),
+            }));
+        };
+        report_voices(&self.store, &offered);
 
         let mut ping = tokio::time::interval(PING_INTERVAL);
         let end = loop {
-            // Start a pending benchmark when idle and the model is there.
+            // Start a pending benchmark when idle and its voice is there.
             if !benchmarking
                 && current.is_none()
-                && let Some(request) = pending_benchmark.clone()
+                && let Some(request) = pending_benchmark.take_if(|r| self.store.has(&r.voice))
             {
-                let spec = request.model.clone().or_else(|| self.own_model(&policy));
-                match spec {
-                    Some(spec) if self.store.has(&spec) => {
-                        pending_benchmark = None;
-                        benchmarking = true;
-                        self.set_status(|s| s.working = true);
-                        self.spawn_benchmark(spec, internal_tx.clone());
-                    }
-                    Some(spec) => self.start_download(spec, &internal_tx),
-                    None => pending_benchmark = None,
-                }
+                benchmarking = true;
+                self.set_status(|s| s.working = true);
+                self.spawn_benchmark(request, internal_tx.clone());
             }
             // Apply a staged update as soon as nothing is running.
             if self.staged.is_some() && !benchmarking && current.is_none() {
@@ -422,9 +417,8 @@ impl Agent {
                                 Err(e) => { warn!("invalid server message: {e}"); continue; }
                             };
                             match msg {
-                                ServerMessage::Offer { job_id, model, language, translate, audio_ms } => {
+                                ServerMessage::Offer { job_id, voice, text_chars } => {
                                     let busy = current.is_some() || benchmarking || self.staged.is_some();
-                                    let spec = model.or_else(|| self.own_model(&policy));
                                     let reply = |accept: bool, reason: Option<&str>| PeerMessage::OfferReply {
                                         job_id, accept, reason: reason.map(str::to_string),
                                     };
@@ -432,53 +426,48 @@ impl Agent {
                                         let _ = out_tx.send(json_message(&reply(false, Some(DECLINE_BUSY))));
                                         continue;
                                     }
-                                    let Some(spec) = spec else {
-                                        let _ = out_tx.send(json_message(&reply(false, Some("no model configured"))));
-                                        continue;
-                                    };
-                                    if !self.store.has(&spec) {
-                                        let _ = out_tx.send(json_message(&reply(false, Some(DECLINE_MODEL_MISSING))));
-                                        self.start_download(spec, &internal_tx);
+                                    if !self.store.has(&voice) {
+                                        let _ = out_tx.send(json_message(&reply(false, Some(DECLINE_VOICE_MISSING))));
+                                        // Download this one next.
+                                        wanted_tx.send_if_modified(|list| {
+                                            if list.first() == Some(&voice) {
+                                                return false;
+                                            }
+                                            list.retain(|v| *v != voice);
+                                            list.insert(0, voice);
+                                            true
+                                        });
                                         continue;
                                     }
                                     let _ = out_tx.send(json_message(&reply(true, None)));
-                                    debug!(%job_id, audio_ms, model = %spec.name, "job accepted");
+                                    debug!(%job_id, text_chars, voice = %voice.name, "job accepted");
                                     tones::play(Tone::JobReceived);
                                     let cancel = CancellationToken::new();
-                                    let (audio_tx, audio_rx) = oneshot::channel();
-                                    current = Some(CurrentJob { id: job_id, cancel: cancel.clone(), audio_tx: Some(audio_tx), assembly: None });
+                                    let (text_tx, text_rx) = oneshot::channel();
+                                    current = Some(CurrentJob { id: job_id, cancel: cancel.clone(), text_tx: Some(text_tx) });
                                     self.set_status(|s| s.working = true);
                                     self.spawn_job(JobSpec {
                                         job_id,
-                                        model_path: self.store.path_of(&spec),
-                                        language,
-                                        translate,
+                                        model_path: self.store.model_path(&voice),
+                                        config_path: self.store.config_path(&voice),
                                         cancel,
-                                        audio_rx,
+                                        text_rx,
                                         out_tx: out_tx.clone(),
                                         internal_tx: internal_tx.clone(),
                                     });
                                 }
-                                ServerMessage::Audio { job_id, ephemeral_public_key, chunk_count, sample_count } => {
+                                ServerMessage::Text { job_id, ephemeral_public_key, sealed } => {
                                     let Some(job) = current.as_mut().filter(|j| j.id == job_id) else {
-                                        warn!(%job_id, "audio for an unknown job");
+                                        warn!(%job_id, "text for an unknown job");
                                         continue;
                                     };
-                                    let keys = crypto::decode_key(&ephemeral_public_key)
-                                        .map_err(anyhow::Error::from)
-                                        .and_then(|eph| self.keys.open_session(eph, job_id).map_err(anyhow::Error::from));
-                                    match keys {
-                                        Ok(keys) => {
-                                            let capacity = usize::try_from(sample_count.saturating_mul(2)).unwrap_or(0).min(1 << 31);
-                                            job.assembly = Some(AudioAssembly {
-                                                keys: Arc::new(keys),
-                                                chunk_count,
-                                                sample_count,
-                                                next_seq: 0,
-                                                buffer: Zeroizing::new(Vec::with_capacity(capacity)),
-                                            });
+                                    match open_text(&self.keys, job_id, &ephemeral_public_key, &sealed) {
+                                        Ok(delivery) => {
+                                            if let Some(tx) = job.text_tx.take() {
+                                                let _ = tx.send(delivery);
+                                            }
                                         }
-                                        Err(e) => fail_job(&out_tx, job, &format!("key exchange failed: {e:#}")),
+                                        Err(e) => fail_job(&out_tx, job, &format!("{e:#}")),
                                     }
                                 }
                                 ServerMessage::Cancel { job_id } => {
@@ -487,16 +476,17 @@ impl Agent {
                                         job.cancel.cancel();
                                     }
                                 }
-                                ServerMessage::RunBenchmark { request } => pending_benchmark = Some(request),
+                                ServerMessage::RunBenchmark { request } => {
+                                    pending_benchmark = Some(request);
+                                    self.update_voices(&offered, pending_benchmark.as_ref(), &wanted_tx);
+                                }
                                 ServerMessage::Revoked => break SessionEnd::Unauthorized,
-                                ServerMessage::Welcome { policy: new_policy, .. } => policy = new_policy,
-                            }
-                        }
-                        Message::Binary(frame) => {
-                            let Some(chunk) = AudioChunk::decode(&frame) else { continue };
-                            let Some(job) = current.as_mut().filter(|j| j.id == chunk.job_id) else { continue };
-                            if let Err(e) = receive_chunk(job, chunk) {
-                                fail_job(&out_tx, job, &e);
+                                ServerMessage::Voices { voices } | ServerMessage::Welcome { voices, .. } => {
+                                    info!(voices = voices.len(), "the server's voices changed");
+                                    offered = voices;
+                                    self.update_voices(&offered, pending_benchmark.as_ref(), &wanted_tx);
+                                    report_voices(&self.store, &offered);
+                                }
                             }
                         }
                         Message::Close(frame) => break SessionEnd::Disconnected(format!("closed by the server: {frame:?}")),
@@ -516,20 +506,13 @@ impl Agent {
                             break end;
                         }
                     }
-                    Internal::ModelReady(name) => {
-                        info!(model = %name, "model ready");
-                        let _ = out_tx.send(json_message(&PeerMessage::Models { models: self.model_names(&policy) }));
-                    }
-                    Internal::ModelFailed(name) => {
-                        self.set_status(|s| s.last_error = Some(format!("downloading model {name} failed")));
-                    }
-                    Internal::BenchmarkDone(result) => {
+                    Internal::BenchmarkDone(request, result) => {
                         benchmarking = false;
                         self.set_status(|s| s.working = current.is_some());
                         match result {
                             Ok(result) => {
                                 let speed = result.speed();
-                                info!(model = %result.model, backend = %result.backend, speed = format!("{speed:.1}"), "benchmark finished");
+                                info!(voice = %result.voice, backend = %result.backend, speed = format!("{speed:.1}"), "benchmark finished");
                                 self.set_status(|s| s.score = Some(speed));
                                 let _ = out_tx.send(json_message(&PeerMessage::Benchmark { result }));
                                 if let Some(end) = self.track_worker_health(false, true) { break end; }
@@ -537,8 +520,22 @@ impl Agent {
                             Err(e) => {
                                 warn!("benchmark failed: {e:#}");
                                 if let Some(end) = self.track_worker_health(true, false) { break end; }
+                                if self.config.backend != Backend::Cpu {
+                                    // Try again; repeated failures switch to the CPU.
+                                    pending_benchmark.get_or_insert(request);
+                                }
                             }
                         }
+                    }
+                },
+                Some(event) = sync_rx.recv() => match event {
+                    SyncEvent::Ready => {
+                        self.count_voices(&offered);
+                        report_voices(&self.store, &offered);
+                    }
+                    SyncEvent::Failed(voice, error) => {
+                        warn!(voice = %voice.name, "voice download failed, trying again later: {error}");
+                        self.set_status(|s| s.last_error = Some(format!("downloading voice {} failed", voice.name)));
                     }
                 },
                 Some(command) = self.commands_rx.recv() => {
@@ -600,15 +597,14 @@ impl Agent {
         Some(SessionEnd::Reconnect("backend changed to CPU".into()))
     }
 
-    fn spawn_benchmark(&self, spec: ModelSpec, internal: mpsc::UnboundedSender<Internal>) {
+    fn spawn_benchmark(&self, request: BenchmarkRequest, internal: mpsc::UnboundedSender<Internal>) {
         let worker = self.worker.clone();
-        let path = self.store.path_of(&spec);
-        let backend = self.config.backend;
-        let threads = self.config.threads;
+        let store = self.store.clone();
+        let compute = self.compute();
         tokio::spawn(async move {
             let mut guard = worker.lock().await;
-            let result = match ensure_worker(&mut guard, &path, backend, threads).await {
-                Ok(handle) => crate::benchmark::measure(handle, &spec.name).await,
+            let result = match ensure_worker(&mut guard, compute).await {
+                Ok(handle) => crate::benchmark::measure(handle, &store, &request.voice).await,
                 Err(e) => Err(e),
             };
             if result.is_err() {
@@ -618,25 +614,21 @@ impl Agent {
                 }
             }
             drop(guard);
-            let _ = internal.send(Internal::BenchmarkDone(result));
+            let _ = internal.send(Internal::BenchmarkDone(request, result));
         });
     }
 
     fn spawn_job(&self, job: JobSpec) {
-        let worker = self.worker.clone();
-        let backend = self.config.backend;
-        let threads = self.config.threads;
-        tokio::spawn(run_job(job, worker, backend, threads));
+        tokio::spawn(run_job(job, self.worker.clone(), self.compute()));
     }
 }
 
 struct JobSpec {
     job_id: Uuid,
     model_path: std::path::PathBuf,
-    language: Option<String>,
-    translate: bool,
+    config_path: std::path::PathBuf,
     cancel: CancellationToken,
-    audio_rx: oneshot::Receiver<AudioDelivery>,
+    text_rx: oneshot::Receiver<TextDelivery>,
     out_tx: mpsc::UnboundedSender<Message>,
     internal_tx: mpsc::UnboundedSender<Internal>,
 }
@@ -653,72 +645,99 @@ fn fail_job(out_tx: &mpsc::UnboundedSender<Message>, job: &mut CurrentJob, error
         retryable: true,
     }));
     job.cancel.cancel();
-    job.assembly = None;
-    job.audio_tx = None;
+    job.text_tx = None;
 }
 
-/// Decrypts one audio chunk; hands the audio to the job when complete.
-fn receive_chunk(job: &mut CurrentJob, chunk: AudioChunk) -> Result<(), String> {
-    let assembly = job.assembly.as_mut().ok_or("audio chunk before the audio header")?;
-    if chunk.seq != assembly.next_seq || chunk.seq >= assembly.chunk_count {
-        return Err(format!("unexpected audio chunk {}", chunk.seq));
-    }
-    let expected_last = chunk.seq + 1 == assembly.chunk_count;
-    if chunk.last != expected_last {
-        return Err("audio chunk with a wrong end marker".into());
-    }
+/// Decrypts the text of a job.
+fn open_text(
+    keys: &PeerKeypair,
+    job_id: Uuid,
+    ephemeral_public_key: &str,
+    sealed: &str,
+) -> anyhow::Result<TextDelivery> {
+    let ephemeral = crypto::decode_key(ephemeral_public_key).context("key exchange failed")?;
+    let session = keys.open_session(ephemeral, job_id).context("key exchange failed")?;
+    let sealed = decode_sealed(sealed).context("the text is not valid base64")?;
     let plain = Zeroizing::new(
-        assembly
-            .keys
-            .open_audio(chunk.seq, chunk.last, &chunk.ciphertext)
-            .map_err(|e| format!("decrypting audio failed: {e}"))?,
+        session
+            .open_text(0, true, &sealed)
+            .context("decrypting the text failed")?,
     );
-    assembly.buffer.extend_from_slice(&plain);
-    assembly.next_seq += 1;
-    if chunk.last {
-        let assembly = job.assembly.take().expect("checked above");
-        let pcm = Zeroizing::new(bytes_to_pcm(&assembly.buffer));
-        if pcm.len() as u64 != assembly.sample_count {
-            return Err("audio length does not match the header".into());
-        }
-        if let Some(tx) = job.audio_tx.take() {
-            let _ = tx.send((pcm, assembly.keys));
-        }
-    }
-    Ok(())
+    let task = serde_json::from_slice(&plain).context("the text message is invalid")?;
+    Ok((task, session))
 }
 
-/// Makes sure the worker runs with the right model and backend.
-async fn ensure_worker<'a>(
-    guard: &'a mut Option<WorkerHandle>,
-    model_path: &std::path::Path,
-    backend: Backend,
-    threads: u32,
-) -> anyhow::Result<&'a mut WorkerHandle> {
-    let reusable = guard
-        .as_ref()
-        .is_some_and(|w| w.model_path == model_path && w.backend == backend);
-    if !reusable {
+/// Encrypts the audio of one job and sends it to the server.
+struct AudioSender<'a> {
+    job_id: Uuid,
+    keys: SessionKeys,
+    out_tx: &'a mpsc::UnboundedSender<Message>,
+    seq: u32,
+    sample_rate: u32,
+    sample_count: u64,
+    failed: bool,
+}
+
+impl AudioSender<'_> {
+    fn send(&mut self, sample_rate: u32, pcm: &[i16]) {
+        self.sample_rate = sample_rate;
+        self.sample_count += pcm.len() as u64;
+        let bytes = Zeroizing::new(pcm_to_bytes(pcm));
+        for chunk in bytes.chunks(AUDIO_CHUNK_SIZE) {
+            let Ok(ciphertext) = self.keys.seal_audio(self.seq, false, chunk) else {
+                self.failed = true;
+                return;
+            };
+            let frame = AudioChunk {
+                job_id: self.job_id,
+                seq: self.seq,
+                last: false,
+                ciphertext,
+            };
+            let _ = self.out_tx.send(Message::Binary(frame.encode().into()));
+            self.seq += 1;
+        }
+    }
+
+    fn finish(self, processing_ms: u64, first_audio_ms: Option<u64>) -> anyhow::Result<PeerMessage> {
+        anyhow::ensure!(!self.failed, "encryption failed");
+        let result = SpeechResult {
+            sample_rate: self.sample_rate,
+            sample_count: self.sample_count,
+            processing_ms,
+            first_audio_ms,
+        };
+        let sealed = self.keys.seal_audio(self.seq, true, &serde_json::to_vec(&result)?)?;
+        Ok(PeerMessage::JobFinished {
+            job_id: self.job_id,
+            seq: self.seq,
+            sealed: encode_sealed(&sealed),
+        })
+    }
+}
+
+/// Makes sure the worker runs on the right device.
+async fn ensure_worker(guard: &mut Option<WorkerHandle>, compute: Compute) -> anyhow::Result<&mut WorkerHandle> {
+    if guard.as_ref().is_none_or(|w| w.compute != compute) {
         if let Some(old) = guard.take() {
             old.shutdown().await;
         }
         *guard = Some(
-            WorkerHandle::start(model_path, backend, threads)
+            WorkerHandle::start(compute)
                 .await
-                .context("starting the transcription worker")?,
+                .context("starting the speech worker")?,
         );
     }
     Ok(guard.as_mut().expect("worker was just started"))
 }
 
-async fn run_job(job: JobSpec, worker: Arc<Mutex<Option<WorkerHandle>>>, backend: Backend, threads: u32) {
+async fn run_job(job: JobSpec, worker: Arc<Mutex<Option<WorkerHandle>>>, compute: Compute) {
     let JobSpec {
         job_id,
         model_path,
-        language,
-        translate,
+        config_path,
         cancel,
-        audio_rx,
+        text_rx,
         out_tx,
         internal_tx,
     } = job;
@@ -733,8 +752,7 @@ async fn run_job(job: JobSpec, worker: Arc<Mutex<Option<WorkerHandle>>>, backend
     let mut succeeded = false;
 
     let mut guard = worker.lock().await;
-    // Load the model while the audio is still arriving.
-    let handle = match ensure_worker(&mut guard, &model_path, backend, threads).await {
+    let handle = match ensure_worker(&mut guard, compute).await {
         Ok(h) => Some(h),
         Err(e) => {
             send_failed(format!("{e:#}"));
@@ -744,51 +762,36 @@ async fn run_job(job: JobSpec, worker: Arc<Mutex<Option<WorkerHandle>>>, backend
     };
 
     if let Some(handle) = handle {
-        let audio = tokio::select! {
-            audio = audio_rx => audio.ok(),
+        let text = tokio::select! {
+            text = text_rx => text.ok(),
             () = cancel.cancelled() => None,
-            () = tokio::time::sleep(Duration::from_secs(600)) => None,
+            () = tokio::time::sleep(Duration::from_secs(60)) => None,
         };
-        if let Some((pcm, keys)) = audio {
-            let audio_ready = Instant::now();
-            let mut seq: u32 = 0;
-            let mut first_segment_ms = None;
+        if let Some((task, keys)) = text {
+            let text_ready = Instant::now();
+            let mut first_audio_ms = None;
+            let mut sender = AudioSender {
+                job_id,
+                keys,
+                out_tx: &out_tx,
+                seq: 0,
+                sample_rate: 0,
+                sample_count: 0,
+                failed: false,
+            };
             let result = handle
-                .transcribe(&pcm, language, translate, &cancel, |segment| {
-                    first_segment_ms.get_or_insert_with(|| audio_ready.elapsed().as_millis() as u64);
-                    let Ok(plain) = serde_json::to_vec(&segment) else {
-                        return;
-                    };
-                    if let Ok(sealed) = keys.seal_result(seq, false, &plain) {
-                        let _ = out_tx.send(json_message(&PeerMessage::Segment {
-                            job_id,
-                            seq,
-                            sealed: encode_sealed(&sealed),
-                        }));
-                        seq += 1;
-                    }
+                .speak(&model_path, &config_path, &task, &cancel, |rate, pcm| {
+                    first_audio_ms.get_or_insert_with(|| text_ready.elapsed().as_millis() as u64);
+                    sender.send(rate, pcm);
                 })
                 .await;
-            drop(pcm);
             match result {
-                Ok(output) => {
-                    let result = TranscriptResult {
-                        language: output.language,
-                        segments: output.segments,
-                        processing_ms: output.processing_ms,
-                        first_segment_ms,
-                    };
-                    match serde_json::to_vec(&result)
-                        .map_err(anyhow::Error::from)
-                        .and_then(|plain| keys.seal_result(seq, true, &plain).map_err(anyhow::Error::from))
-                    {
-                        Ok(sealed) => {
-                            let _ = out_tx.send(json_message(&PeerMessage::JobFinished {
-                                job_id,
-                                seq,
-                                sealed: encode_sealed(&sealed),
-                            }));
-                            info!(%job_id, processing_ms = result.processing_ms, segments = result.segments.len(), "job finished");
+                Ok(processing_ms) => {
+                    let samples = sender.sample_count;
+                    match sender.finish(processing_ms, first_audio_ms) {
+                        Ok(message) => {
+                            let _ = out_tx.send(json_message(&message));
+                            info!(%job_id, processing_ms, samples, "job finished");
                             succeeded = true;
                         }
                         Err(e) => send_failed(format!("sealing the result failed: {e:#}")),
@@ -799,10 +802,11 @@ async fn run_job(job: JobSpec, worker: Arc<Mutex<Option<WorkerHandle>>>, backend
                     warn!(%job_id, "the worker process crashed");
                     guard.take();
                     worker_failed = true;
-                    send_failed("the transcription worker crashed".into());
+                    send_failed("the speech worker crashed".into());
                 }
                 Err(WorkerError::Failed(message)) => {
-                    warn!(%job_id, %message, "transcription failed");
+                    warn!(%job_id, %message, "speaking failed");
+                    worker_failed = true;
                     send_failed(message);
                 }
             }

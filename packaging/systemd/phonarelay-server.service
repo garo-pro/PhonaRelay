@@ -1,14 +1,14 @@
 [Unit]
-Description=VerbaRelay server (distributes transcription jobs)
-Documentation=https://github.com/garo-pro/VerbaRelay
+Description=PhonaRelay server (distributes text-to-speech jobs)
+Documentation=https://github.com/garo-pro/PhonaRelay
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=verbarelay
-Group=verbarelay
-ExecStart=/usr/local/bin/verbarelay-server --config /etc/verbarelay/server.toml serve
+User=phonarelay
+Group=phonarelay
+ExecStart=/usr/local/bin/phonarelay-server --config /etc/phonarelay/server.toml serve
 Restart=on-failure
 RestartSec=5
 
@@ -23,8 +23,8 @@ ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
 LockPersonality=true
-ReadWritePaths=/var/lib/verbarelay
-StateDirectory=verbarelay
+ReadWritePaths=/var/lib/phonarelay
+StateDirectory=phonarelay
 # Allow binding ports below 1024 without root (e.g. 443).
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 

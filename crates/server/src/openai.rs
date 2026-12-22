@@ -1,33 +1,45 @@
 //! OpenAI compatible endpoints, so OpenAI SDKs and tools can use the server as base URL.
 //!
-//! * `POST /v1/audio/transcriptions` and `POST /v1/audio/translations` (multipart/form-data)
+//! * `POST /v1/audio/speech` (JSON)
 //! * `GET /v1/models`
+//! * `GET /v1/audio/voices` (not part of OpenAI's API, but several tools ask for it)
 //!
-//! They use the same API tokens, rate limits, model policy and scheduler as `/api/v1`.
-//! OpenAI model names (`whisper-1`, `gpt-4o-transcribe`, ...) stand for the server's
-//! default model. `prompt`, `temperature` and the other tuning fields are accepted and
-//! ignored. Served only with `[openai] enabled = true`.
+//! They use the same API tokens, rate limits, voice policy and scheduler as `/api/v1`.
+//! OpenAI's voice names (`alloy`, `nova`, ...) stand for the server's default voice unless
+//! `[voices.aliases]` says otherwise. `instructions` is accepted and ignored, and so are
+//! the model names. Served only with `[openai] enabled = true`.
 
 use std::convert::Infallible;
 use std::time::Instant;
 
 use axum::Json;
-use axum::extract::{Multipart, State};
+use axum::extract::State;
+use axum::extract::rejection::JsonRejection;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use phonarelay_protocol::speech::SpeechOptions;
+use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
-use verbarelay_protocol::transcript::Segment;
 
-use crate::api::{self, JobContext, Submission};
+use crate::api::{self, Submission};
 use crate::app::{ApiError, SharedState};
-use crate::formats::{FinalTranscript, OutputFormat};
-use crate::scheduler::{JobEvent, JobHandle, PeerFilter};
+use crate::encode::{self, AudioFormat, Encoder};
+use crate::scheduler::PeerFilter;
+
+/// Sample rate of OpenAI's raw `pcm` format, which players take for granted.
+const PCM_RATE: u32 = 24_000;
+
+/// Voice names of OpenAI's speech API.
+const OPENAI_VOICES: [&str; 13] = [
+    "alloy", "ash", "ballad", "cedar", "coral", "echo", "fable", "marin", "nova", "onyx", "sage", "shimmer", "verse",
+];
 
 /// An error in OpenAI's shape: `{"error": {"message", "type", "param", "code"}}`.
+#[derive(Debug)]
 pub struct OpenAiError(ApiError);
 
 impl From<ApiError> for OpenAiError {
@@ -60,506 +72,163 @@ impl IntoResponse for OpenAiError {
     }
 }
 
-/// Model names of OpenAI's speech-to-text API; they mean "the server's default model".
-fn is_openai_model(name: &str) -> bool {
-    name == "whisper-1" || name.starts_with("gpt-")
-}
-
 /// `GET /v1/models`
 pub async fn models(State(app): State<SharedState>, headers: HeaderMap) -> Result<Json<Value>, OpenAiError> {
     api::authenticate(&app, &headers)?;
-    let model = |id: &str| json!({ "id": id, "object": "model", "created": 0, "owned_by": "verbarelay" });
-    let mut data = vec![model("whisper-1")];
-    data.extend(app.config.allowed_models().iter().map(|m| model(&m.name)));
+    let model = |id: &str| json!({ "id": id, "object": "model", "created": 0, "owned_by": "phonarelay" });
+    let data: Vec<Value> = ["tts-1", "tts-1-hd", "gpt-4o-mini-tts"]
+        .into_iter()
+        .map(model)
+        .collect();
     Ok(Json(json!({ "object": "list", "data": data })))
 }
 
-/// Response formats of OpenAI's audio API.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ResponseFormat {
-    Json,
-    VerboseJson,
-    Text,
-    Srt,
-    Vtt,
+/// `GET /v1/audio/voices`
+pub async fn voices(State(app): State<SharedState>, headers: HeaderMap) -> Result<Json<Value>, OpenAiError> {
+    api::authenticate(&app, &headers)?;
+    let voices: Vec<Value> = app
+        .library
+        .voices()
+        .iter()
+        .map(|v| json!({ "id": v.spec.name, "name": v.spec.name }))
+        .collect();
+    Ok(Json(json!({ "voices": voices })))
 }
 
-impl ResponseFormat {
-    fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "json" => Some(Self::Json),
-            "verbose_json" => Some(Self::VerboseJson),
-            "text" => Some(Self::Text),
-            "srt" => Some(Self::Srt),
-            "vtt" => Some(Self::Vtt),
-            _ => None,
-        }
-    }
+/// A voice name, or the `{"id": "..."}` form of custom voices.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum VoiceField {
+    Name(String),
+    Custom { id: String },
 }
 
-#[derive(Default)]
-struct Fields {
-    file: Option<(Vec<u8>, Option<String>)>,
-    model: Option<String>,
-    language: Option<String>,
+/// The body of `POST /v1/audio/speech`. Other fields are ignored.
+#[derive(Debug, Deserialize)]
+pub struct SpeechRequest {
+    input: String,
+    voice: Option<VoiceField>,
     response_format: Option<String>,
-    stream: bool,
+    speed: Option<f32>,
+    stream_format: Option<String>,
 }
 
-async fn read_fields(mut multipart: Multipart) -> Result<Fields, ApiError> {
-    let mut fields = Fields::default();
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| ApiError::bad_request(e.to_string()))?
-    {
-        let name = field.name().unwrap_or_default().to_string();
-        if name == "file" {
-            let file_name = field.file_name().map(str::to_string);
-            let bytes = field.bytes().await.map_err(|e| ApiError::bad_request(e.to_string()))?;
-            fields.file = Some((bytes.to_vec(), file_name));
-            continue;
-        }
-        let value = field.text().await.map_err(|e| ApiError::bad_request(e.to_string()))?;
-        let value = value.trim();
-        match name.as_str() {
-            "model" if !value.is_empty() => fields.model = Some(value.to_string()),
-            "language" if !value.is_empty() => fields.language = Some(value.to_ascii_lowercase()),
-            "response_format" if !value.is_empty() => fields.response_format = Some(value.to_string()),
-            "stream" => fields.stream = api::parse_bool(value)?,
-            // prompt, temperature, timestamp_granularities[], include[], chunking_strategy, ...
-            _ => {}
-        }
-    }
-    Ok(fields)
+/// The voice to ask the library for; `None` for the default one.
+fn requested_voice<'a>(app: &SharedState, voice: Option<&'a VoiceField>) -> Option<&'a str> {
+    let (VoiceField::Name(name) | VoiceField::Custom { id: name }) = voice?;
+    let is_openai = OPENAI_VOICES.contains(&name.to_ascii_lowercase().as_str());
+    (!is_openai || app.library.find(name).is_some()).then_some(name)
 }
 
-/// `POST /v1/audio/transcriptions`
-pub async fn transcriptions(
+/// `POST /v1/audio/speech`
+pub async fn speech(
     State(app): State<SharedState>,
     headers: HeaderMap,
-    multipart: Multipart,
-) -> Result<Response, OpenAiError> {
-    handle(app, headers, multipart, false).await
-}
-
-/// `POST /v1/audio/translations` (into English)
-pub async fn translations(
-    State(app): State<SharedState>,
-    headers: HeaderMap,
-    multipart: Multipart,
-) -> Result<Response, OpenAiError> {
-    handle(app, headers, multipart, true).await
-}
-
-async fn handle(
-    app: SharedState,
-    headers: HeaderMap,
-    multipart: Multipart,
-    translate: bool,
+    body: Result<Json<SpeechRequest>, JsonRejection>,
 ) -> Result<Response, OpenAiError> {
     let started = Instant::now();
     let created_at = crate::db::now();
     let (token_id, guard) = api::admit(&app, &headers)?;
 
-    let fields = read_fields(multipart).await?;
-    let (data, file_name) = fields
-        .file
-        .ok_or_else(|| ApiError::bad_request("the 'file' field is required"))?;
-    let format = match fields.response_format.as_deref() {
-        None => ResponseFormat::Json,
-        Some(f) => ResponseFormat::parse(f)
-            .ok_or_else(|| ApiError::bad_request("response_format must be json, verbose_json, text, srt or vtt"))?,
+    let request = api::json_body(body)?;
+    let format = match request.response_format.as_deref() {
+        None => AudioFormat::Mp3,
+        Some(f) => AudioFormat::parse(f).ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "response_format '{f}' is not supported; use {}",
+                AudioFormat::NAMES
+            ))
+        })?,
     };
-    // Translations have no language field in OpenAI's API; the source language is detected.
-    let language = if translate {
-        None
-    } else {
-        api::validate_language(fields.language)?
+    let sse = match request.stream_format.as_deref() {
+        None | Some("audio") => false,
+        Some("sse") => true,
+        Some(_) => return Err(ApiError::bad_request("stream_format must be audio or sse").into()),
     };
-    let requested = fields.model.as_deref().filter(|m| !is_openai_model(m));
-    let (model, notices, override_rejected) = api::resolve_model(&app, requested)?;
-
+    let voice = api::resolve_voice(&app, requested_voice(&app, request.voice.as_ref()))?;
+    let options = SpeechOptions {
+        length_scale: api::in_range("speed", request.speed, 0.25, 4.0)?.map(|s| 1.0 / s),
+        sentence_silence_ms: app.config.speech.sentence_silence_ms,
+        ..SpeechOptions::default()
+    };
     let submission = Submission {
-        data,
-        file_name,
-        model,
-        language,
-        translate,
-        // Streamed text has to arrive in order, which split recordings cannot guarantee.
-        split: !fields.stream,
+        text: api::prepare_text(&app, &request.input)?,
+        voice,
+        options,
+        split: true,
+        // OpenAI sends all audio while it is produced. FLAC has to be complete before the
+        // first byte, and WAV players dislike files of unknown length.
+        stream: sse || !matches!(format, AudioFormat::Flac | AudioFormat::Wav),
         peers: PeerFilter::default(),
-        notices,
-        override_rejected,
     };
-    let (context, handle) = api::submit(app, token_id, guard, started, created_at, submission).await?;
-    if fields.stream {
-        return Ok(stream_response(context, handle).into_response());
-    }
-    let transcript = api::wait_for(context, handle)
-        .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e))?;
-    let mut response = render(&transcript, format, translate);
-    api::notice_headers(&mut response, &transcript.notices);
-    Ok(response)
-}
-
-fn usage(transcript: &FinalTranscript) -> Value {
-    json!({ "type": "duration", "seconds": transcript.duration_ms.div_ceil(1000) })
-}
-
-fn render(transcript: &FinalTranscript, format: ResponseFormat, translate: bool) -> Response {
-    let text = |format: OutputFormat| {
-        (
-            [(header::CONTENT_TYPE, format.content_type())],
-            transcript.render(format),
-        )
-            .into_response()
+    let stream = submission.stream;
+    let (context, handle) = api::submit(app, token_id, guard, started, created_at, submission);
+    let rate = handle.job.voice.sample_rate;
+    let content_type = match format {
+        AudioFormat::Pcm => format.content_type(PCM_RATE),
+        _ => format.content_type(rate),
     };
-    match format {
-        ResponseFormat::Json => Json(json!({ "text": transcript.text, "usage": usage(transcript) })).into_response(),
-        ResponseFormat::VerboseJson => Json(verbose_json(transcript, translate)).into_response(),
-        ResponseFormat::Text => text(OutputFormat::Text),
-        ResponseFormat::Srt => text(OutputFormat::Srt),
-        ResponseFormat::Vtt => text(OutputFormat::Vtt),
+    if !stream {
+        let encode = move |pcm: &[i16]| encode::encode(format, rate, pcm);
+        return Ok(api::wait_response(context, handle, encode, content_type).await?);
     }
-}
-
-fn verbose_json(transcript: &FinalTranscript, translate: bool) -> Value {
-    let segments: Vec<Value> = transcript
-        .segments
-        .iter()
-        .filter(|s| !s.text.trim().is_empty())
-        .enumerate()
-        .map(|(id, s)| {
-            json!({
-                "id": id,
-                "seek": 0,
-                "start": s.start_ms as f64 / 1000.0,
-                "end": s.end_ms as f64 / 1000.0,
-                "text": s.text,
-                "tokens": [],
-                "temperature": 0.0,
-                "avg_logprob": 0.0,
-                "compression_ratio": 0.0,
-                "no_speech_prob": 0.0,
-            })
-        })
-        .collect();
-    json!({
-        "task": if translate { "translate" } else { "transcribe" },
-        "language": language_name(&transcript.language),
-        "duration": transcript.duration_ms as f64 / 1000.0,
-        "text": transcript.text,
-        "segments": segments,
-        "usage": usage(transcript),
-    })
-}
-
-fn data_event(data: Value) -> Event {
-    Event::default().data(data.to_string())
-}
-
-/// Turns live segments into `transcript.text.delta` texts that add up to the final text.
-#[derive(Debug, Default)]
-struct Deltas {
-    started: bool,
-    sent_until_ms: u64,
-}
-
-impl Deltas {
-    fn text(&mut self, segment: &Segment) -> Option<String> {
-        let text = segment.text.trim();
-        // A part that fails and is retried on another peer starts over from its beginning;
-        // skip what was already sent. Streamed jobs are a single part, so times only grow.
-        if text.is_empty() || segment.start_ms < self.sent_until_ms {
-            return None;
-        }
-        // Segment texts are joined with single spaces, like the final text.
-        let delta = if std::mem::replace(&mut self.started, true) {
-            format!(" {text}")
-        } else {
-            text.to_string()
-        };
-        self.sent_until_ms = segment.end_ms;
-        Some(delta)
+    let encoder = match format {
+        AudioFormat::Pcm => Encoder::pcm_at(rate, PCM_RATE),
+        _ => Encoder::new(format, rate).map_err(ApiError::internal)?,
+    };
+    if !sse {
+        return Ok(api::stream_response(context, handle, encoder, content_type).await?);
     }
 
-    fn event(&mut self, event: JobEvent) -> Option<Event> {
-        let JobEvent::Segment { segment, .. } = event else {
-            return None;
-        };
-        self.text(&segment)
-            .map(|delta| data_event(json!({ "type": "transcript.text.delta", "delta": delta })))
-    }
-}
-
-/// OpenAI's transcript stream: `transcript.text.delta` events, then `transcript.text.done`.
-fn stream_response(
-    context: JobContext,
-    handle: JobHandle,
-) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
-    let (tx, rx) = mpsc::channel::<Event>(64);
-    let JobHandle {
-        job,
-        mut events,
-        mut outcome,
-    } = handle;
-
-    tokio::spawn(async move {
-        let send = |event: Event| {
-            let tx = tx.clone();
-            async move { tx.send(event).await.is_ok() }
-        };
-        let mut deltas = Deltas::default();
-        let mut alive = true;
-        let result = loop {
-            if !alive {
-                break Err("the client disconnected".to_string());
-            }
-            tokio::select! {
-                Some(event) = events.recv() => {
-                    if let Some(event) = deltas.event(event) {
-                        alive = send(event).await;
-                    }
-                }
-                result = &mut outcome => break result.unwrap_or_else(|_| Err("the job was cancelled".to_string())),
-                () = tx.closed() => alive = false,
-            }
-        };
-        if !alive {
-            job.cancel.cancel();
+    // `speech.audio.delta` events with base64 audio, then `speech.audio.done`.
+    let chars = handle.job.text_chars;
+    let audio = ReceiverStream::new(api::encode_live(context, handle, encoder)).map(move |item| match item {
+        Ok(bytes) => {
+            let audio = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            json!({ "type": "speech.audio.delta", "audio": audio })
         }
-        while let Ok(event) = events.try_recv() {
-            if let Some(event) = deltas.event(event) {
-                send(event).await;
-            }
+        Err(e) => {
+            json!({ "type": "error", "error": { "message": e, "type": "server_error" } })
         }
-
-        let transcript = result.map(|results| api::assemble(&job, results, context.notices().to_vec()));
-        context.finish(&job, &transcript);
-        match &transcript {
-            Ok(t) => {
-                send(data_event(
-                    json!({ "type": "transcript.text.done", "text": t.text, "usage": usage(t) }),
-                ))
-                .await
-            }
-            Err(e) => {
-                send(data_event(
-                    json!({ "type": "error", "error": { "message": e, "type": "server_error" } }),
-                ))
-                .await
-            }
-        };
-        drop(context);
     });
-
-    Sse::new(ReceiverStream::new(rx).map(Ok)).keep_alive(KeepAlive::default())
-}
-
-/// Whisper's language names, which OpenAI's `verbose_json` reports instead of codes.
-const LANGUAGES: &[(&str, &str)] = &[
-    ("en", "english"),
-    ("zh", "chinese"),
-    ("de", "german"),
-    ("es", "spanish"),
-    ("ru", "russian"),
-    ("ko", "korean"),
-    ("fr", "french"),
-    ("ja", "japanese"),
-    ("pt", "portuguese"),
-    ("tr", "turkish"),
-    ("pl", "polish"),
-    ("ca", "catalan"),
-    ("nl", "dutch"),
-    ("ar", "arabic"),
-    ("sv", "swedish"),
-    ("it", "italian"),
-    ("id", "indonesian"),
-    ("hi", "hindi"),
-    ("fi", "finnish"),
-    ("vi", "vietnamese"),
-    ("he", "hebrew"),
-    ("uk", "ukrainian"),
-    ("el", "greek"),
-    ("ms", "malay"),
-    ("cs", "czech"),
-    ("ro", "romanian"),
-    ("da", "danish"),
-    ("hu", "hungarian"),
-    ("ta", "tamil"),
-    ("no", "norwegian"),
-    ("th", "thai"),
-    ("ur", "urdu"),
-    ("hr", "croatian"),
-    ("bg", "bulgarian"),
-    ("lt", "lithuanian"),
-    ("la", "latin"),
-    ("mi", "maori"),
-    ("ml", "malayalam"),
-    ("cy", "welsh"),
-    ("sk", "slovak"),
-    ("te", "telugu"),
-    ("fa", "persian"),
-    ("lv", "latvian"),
-    ("bn", "bengali"),
-    ("sr", "serbian"),
-    ("az", "azerbaijani"),
-    ("sl", "slovenian"),
-    ("kn", "kannada"),
-    ("et", "estonian"),
-    ("mk", "macedonian"),
-    ("br", "breton"),
-    ("eu", "basque"),
-    ("is", "icelandic"),
-    ("hy", "armenian"),
-    ("ne", "nepali"),
-    ("mn", "mongolian"),
-    ("bs", "bosnian"),
-    ("kk", "kazakh"),
-    ("sq", "albanian"),
-    ("sw", "swahili"),
-    ("gl", "galician"),
-    ("mr", "marathi"),
-    ("pa", "punjabi"),
-    ("si", "sinhala"),
-    ("km", "khmer"),
-    ("sn", "shona"),
-    ("yo", "yoruba"),
-    ("so", "somali"),
-    ("af", "afrikaans"),
-    ("oc", "occitan"),
-    ("ka", "georgian"),
-    ("be", "belarusian"),
-    ("tg", "tajik"),
-    ("sd", "sindhi"),
-    ("gu", "gujarati"),
-    ("am", "amharic"),
-    ("yi", "yiddish"),
-    ("lo", "lao"),
-    ("uz", "uzbek"),
-    ("fo", "faroese"),
-    ("ht", "haitian creole"),
-    ("ps", "pashto"),
-    ("tk", "turkmen"),
-    ("nn", "nynorsk"),
-    ("mt", "maltese"),
-    ("sa", "sanskrit"),
-    ("lb", "luxembourgish"),
-    ("my", "myanmar"),
-    ("bo", "tibetan"),
-    ("tl", "tagalog"),
-    ("mg", "malagasy"),
-    ("as", "assamese"),
-    ("tt", "tatar"),
-    ("haw", "hawaiian"),
-    ("ln", "lingala"),
-    ("ha", "hausa"),
-    ("ba", "bashkir"),
-    ("jw", "javanese"),
-    ("su", "sundanese"),
-    ("yue", "cantonese"),
-];
-
-/// The Whisper name of a language code; unknown codes are returned unchanged.
-fn language_name(code: &str) -> String {
-    LANGUAGES
-        .iter()
-        .find(|(c, _)| *c == code)
-        .map_or_else(|| code.to_string(), |(_, name)| (*name).to_string())
+    // The end event only follows if no error came before it.
+    let mut ok = true;
+    let done = json!({
+        "type": "speech.audio.done",
+        "usage": { "input_tokens": chars, "output_tokens": 0, "total_tokens": chars },
+    });
+    let events = audio.chain(tokio_stream::once(done)).filter_map(move |event| {
+        let last = event["type"] == "speech.audio.done";
+        if event["type"] == "error" {
+            ok = false;
+        }
+        (ok || !last).then(|| Ok::<_, Infallible>(Event::default().data(event.to_string())))
+    });
+    Ok(Sse::new(events).keep_alive(KeepAlive::default()).into_response())
 }
 
 #[cfg(test)]
 mod tests {
-    use axum::body::to_bytes;
-    use uuid::Uuid;
-
     use super::*;
 
-    fn transcript() -> FinalTranscript {
-        let segments = vec![
-            Segment {
-                start_ms: 0,
-                end_ms: 1500,
-                text: " Hello world.".into(),
-            },
-            Segment {
-                start_ms: 1500,
-                end_ms: 1600,
-                text: " ".into(),
-            },
-            Segment {
-                start_ms: 1600,
-                end_ms: 2500,
-                text: " Second line".into(),
-            },
-        ];
-        FinalTranscript::new(Uuid::nil(), segments, "en".into(), None, 2_500, 1, vec![])
-    }
-
-    async fn body(response: Response) -> String {
-        String::from_utf8(to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap()
-    }
-
     #[test]
-    fn deltas_add_up_to_the_text_and_skip_a_retry() {
-        let t = transcript();
-        let mut deltas = Deltas::default();
-        let mut text: String = t.segments[..2].iter().filter_map(|s| deltas.text(s)).collect();
-        // The peer fails after two segments; another peer starts the part over.
-        text.extend(t.segments.iter().filter_map(|s| deltas.text(s)));
-        assert_eq!(text, t.text);
-    }
-
-    #[test]
-    fn openai_model_names_mean_the_default_model() {
-        assert!(is_openai_model("whisper-1"));
-        assert!(is_openai_model("gpt-4o-mini-transcribe"));
-        assert!(!is_openai_model("large-v3"));
+    fn accepts_what_openai_clients_send() {
+        let request: SpeechRequest = serde_json::from_value(json!({
+            "model": "gpt-4o-mini-tts", "input": "Hi", "voice": "nova", "instructions": "cheerful"
+        }))
+        .unwrap();
+        assert!(matches!(request.voice, Some(VoiceField::Name(n)) if n == "nova"));
+        let request: SpeechRequest =
+            serde_json::from_value(json!({ "model": "tts-1", "input": "Hi", "voice": { "id": "de" } })).unwrap();
+        assert!(matches!(request.voice, Some(VoiceField::Custom { id }) if id == "de"));
     }
 
     #[tokio::test]
-    async fn json_and_verbose_json_match_openai() {
-        let t = transcript();
-        let json: Value = serde_json::from_str(&body(render(&t, ResponseFormat::Json, false)).await).unwrap();
-        assert_eq!(json["text"], "Hello world. Second line");
-        assert_eq!(json["usage"]["seconds"], 3);
-
-        let verbose: Value = serde_json::from_str(&body(render(&t, ResponseFormat::VerboseJson, true)).await).unwrap();
-        assert_eq!(verbose["task"], "translate");
-        assert_eq!(verbose["language"], "english");
-        assert_eq!(verbose["duration"], 2.5);
-        let segments = verbose["segments"].as_array().unwrap();
-        assert_eq!(segments.len(), 2);
-        assert_eq!(segments[1]["id"], 1);
-        assert_eq!(segments[1]["start"], 1.6);
-
-        assert_eq!(
-            body(render(&t, ResponseFormat::Text, false)).await,
-            "Hello world. Second line\n"
-        );
-        assert!(body(render(&t, ResponseFormat::Vtt, false)).await.starts_with("WEBVTT"));
-    }
-
-    #[tokio::test]
-    async fn errors_use_the_openai_shape() {
-        let response = OpenAiError::from(ApiError::unauthorized()).into_response();
+    async fn errors_have_openai_shape() {
+        let response = OpenAiError(ApiError::unauthorized()).into_response();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        let json: Value = serde_json::from_str(&body(response).await).unwrap();
-        assert_eq!(json["error"]["code"], "invalid_api_key");
-        assert_eq!(json["error"]["message"], "missing or invalid token");
-
-        let response =
-            OpenAiError::from(ApiError::too_many("slow down", std::time::Duration::from_secs(3))).into_response();
-        assert_eq!(response.headers()[header::RETRY_AFTER], "3");
-    }
-
-    #[test]
-    fn formats_and_languages() {
-        assert_eq!(ResponseFormat::parse("verbose_json"), Some(ResponseFormat::VerboseJson));
-        assert_eq!(ResponseFormat::parse("diarized_json"), None);
-        assert_eq!(language_name("de"), "german");
-        assert_eq!(language_name("xx"), "xx");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["code"], "invalid_api_key");
     }
 }

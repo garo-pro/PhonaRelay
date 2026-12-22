@@ -1,25 +1,27 @@
-//! The transcription API for callers that submit audio.
+//! The API for callers that want text spoken.
 //!
-//! `POST /api/v1/transcriptions` (multipart/form-data, `Authorization: Bearer <api token>`)
+//! `POST /api/v1/speech` (JSON, `Authorization: Bearer <api token>`)
 //!
 //! | field     | meaning                                                         |
 //! |-----------|-----------------------------------------------------------------|
-//! | file      | the audio file (required)                                       |
-//! | model     | model override (only if the server allows it)                   |
-//! | language  | language code such as "de", or "auto" (default)                 |
-//! | translate | "true" to translate into English                                |
-//! | format    | json (default), text, srt or vtt                                |
-//! | stream    | "true" for Server-Sent Events with live segments                |
-//! | split     | "false" to never split the recording across peers               |
-//! | peer      | peer id or name (comma separated or repeated) that must be used |
+//! | text      | the text to say (required)                                      |
+//! | voice     | voice name, see `GET /api/v1/voices` (only if the server allows it) |
+//! | speaker   | speaker name or number, for voices with several                 |
+//! | speed     | 0.25 to 4, 1 is the voice's own pace                            |
+//! | noise_scale, noise_w_scale | variation of sound and rhythm, 0 to 2          |
+//! | sentence_silence_ms | pause between sentences                               |
+//! | format    | wav (default), mp3, opus, flac or pcm (16-bit samples)          |
+//! | stream    | true to get the audio while it is produced                      |
+//! | split     | false to never split the text across peers                      |
+//! | peer      | peer id or name, or a list of them, that must be used           |
 //! | peer_mode | "require" (default) or "prefer" (fall back to other peers)      |
-//! | exclude_peer | peer id or name that must never be used (repeatable)         |
+//! | exclude_peer | peer id or name, or a list of them, that must never be used  |
 //!
-//! The peer fields only work with `[api] allow_peer_selection = true`. A peer whose
-//! name contains a comma can only be selected with `peer` by its id.
+//! The answer is the audio file. The peer fields only work with
+//! `[api] allow_peer_selection = true`.
 //!
-//! A `VerbaRelay-Job-Id: <uuid>` header keeps the job when the caller disconnects; see
-//! [`crate::kept`] for that and for `GET /api/v1/transcriptions/{id}` and `.../events`.
+//! A `PhonaRelay-Job-Id: <uuid>` header keeps the job when the caller disconnects; see
+//! [`crate::kept`] for that and for `GET /api/v1/speech/{id}`, `.../audio` and `.../events`.
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -27,10 +29,12 @@ use std::time::Instant;
 
 use axum::Json;
 use axum::body::{Body, Bytes};
-use axum::extract::{Multipart, Path, Query, State};
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
+use phonarelay_protocol::speech::{SpeechOptions, duration_ms};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -38,16 +42,16 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::{info, warn};
 use uuid::Uuid;
-use verbarelay_protocol::models::ModelSpec;
-use verbarelay_protocol::transcript::TranscriptResult;
 
 use crate::app::{ApiError, SharedState};
-use crate::audio;
 use crate::auth;
+use crate::config::MAX_SENTENCE_SILENCE_MS;
 use crate::db::JobRecord;
-use crate::formats::{FinalTranscript, OutputFormat};
-use crate::kept::{self, KeptJob};
-use crate::scheduler::{Job, JobEvent, JobHandle, PeerFilter};
+use crate::encode::{self, AudioFormat, Encoder};
+use crate::kept::{self, KeptAudio, KeptJob};
+use crate::library::Voice;
+use crate::scheduler::{Job, JobEvent, JobHandle, JobSpec, PeerFilter, Speech};
+use crate::text;
 
 /// `GET /api/v1/health`: liveness probe without details.
 pub async fn health(State(app): State<SharedState>) -> Json<serde_json::Value> {
@@ -63,14 +67,35 @@ pub async fn status(State(app): State<SharedState>, headers: HeaderMap) -> Resul
     authenticate(&app, &headers)?;
     Ok(Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
-        "policy": {
-            "enforce": app.config.models.enforce,
-            "default_model": app.config.models.default,
-            "allow_request_override": app.config.models.allow_request_override,
-            "allowed_models": app.config.allowed_models().into_iter().map(|m| m.name).collect::<Vec<_>>(),
-        },
+        "default_voice": app.library.default_voice().map(|v| v.spec.name.clone()),
+        "allow_request_override": app.config.voices.allow_request_override,
+        "voices": app.library.voices().iter().map(|v| v.spec.name.clone()).collect::<Vec<_>>(),
         "peers": app.scheduler.peer_statuses(),
     })))
+}
+
+/// `GET /api/v1/voices`: the voices requests may use.
+pub async fn voices(State(app): State<SharedState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    authenticate(&app, &headers)?;
+    let default = app.library.default_voice().map(|v| v.spec.name.clone());
+    let voices: Vec<Value> = app
+        .library
+        .voices()
+        .iter()
+        .map(|v| {
+            json!({
+                "name": v.spec.name,
+                "language": v.language,
+                "language_name": v.language_name,
+                "quality": v.quality,
+                "sample_rate": v.spec.sample_rate,
+                "num_speakers": v.num_speakers,
+                "speakers": v.speakers,
+                "default": Some(&v.spec.name) == default.as_ref(),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "voices": voices })))
 }
 
 pub(crate) fn authenticate(app: &SharedState, headers: &HeaderMap) -> Result<Uuid, ApiError> {
@@ -118,26 +143,59 @@ impl Drop for ActiveJobGuard {
     }
 }
 
-#[derive(Default)]
-struct RequestFields {
-    file: Option<(Vec<u8>, Option<String>)>,
-    model: Option<String>,
-    language: Option<String>,
-    translate: bool,
-    format: Option<String>,
-    stream: bool,
-    split: Option<bool>,
-    peer: Vec<String>,
-    peer_mode: Option<String>,
-    exclude_peer: Vec<String>,
+/// A string or a list of strings.
+#[derive(Debug, Default, Deserialize)]
+#[serde(untagged)]
+enum Names {
+    #[default]
+    None,
+    One(String),
+    Many(Vec<String>),
 }
 
-fn split_list(value: &str) -> impl Iterator<Item = String> + '_ {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(str::to_string)
+impl Names {
+    fn into_vec(self) -> Vec<String> {
+        let names = match self {
+            Self::None => Vec::new(),
+            Self::One(name) => vec![name],
+            Self::Many(names) => names,
+        };
+        names
+            .into_iter()
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .collect()
+    }
+}
+
+/// A speaker's name or number.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum Speaker {
+    Number(u32),
+    Name(String),
+}
+
+/// The body of `POST /api/v1/speech`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpeechRequest {
+    text: String,
+    voice: Option<String>,
+    speaker: Option<Speaker>,
+    speed: Option<f32>,
+    noise_scale: Option<f32>,
+    noise_w_scale: Option<f32>,
+    sentence_silence_ms: Option<u32>,
+    format: Option<String>,
+    #[serde(default)]
+    stream: bool,
+    split: Option<bool>,
+    #[serde(default)]
+    peer: Names,
+    peer_mode: Option<String>,
+    #[serde(default)]
+    exclude_peer: Names,
 }
 
 /// Applies the peer selection policy. Returns the filter and notices for the caller.
@@ -183,80 +241,83 @@ pub(crate) fn parse_bool(value: &str) -> Result<bool, ApiError> {
     }
 }
 
-async fn read_fields(mut multipart: Multipart) -> Result<RequestFields, ApiError> {
-    let mut fields = RequestFields::default();
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| ApiError::bad_request(e.to_string()))?
-    {
-        let name = field.name().unwrap_or_default().to_string();
-        if name == "file" {
-            let file_name = field.file_name().map(str::to_string);
-            let bytes = field.bytes().await.map_err(|e| ApiError::bad_request(e.to_string()))?;
-            fields.file = Some((bytes.to_vec(), file_name));
-            continue;
-        }
-        let value = field.text().await.map_err(|e| ApiError::bad_request(e.to_string()))?;
-        match name.as_str() {
-            "model" if !value.trim().is_empty() => fields.model = Some(value.trim().to_string()),
-            "language" if !value.trim().is_empty() => fields.language = Some(value.trim().to_ascii_lowercase()),
-            "translate" => fields.translate = parse_bool(&value)?,
-            "format" => fields.format = Some(value),
-            "stream" => fields.stream = parse_bool(&value)?,
-            "split" => fields.split = Some(parse_bool(&value)?),
-            "peer" => fields.peer.extend(split_list(&value)),
-            "peer_mode" => fields.peer_mode = Some(value),
-            // Repeatable instead of comma separated, so names with commas work.
-            "exclude_peer" => {
-                let value = value.trim();
-                if !value.is_empty() {
-                    fields.exclude_peer.push(value.to_string());
-                }
-            }
-            _ => {}
-        }
+pub(crate) fn json_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
+    match body {
+        Ok(Json(value)) => Ok(value),
+        Err(rejection) => Err(ApiError::new(rejection.status(), rejection.body_text())),
     }
-    Ok(fields)
 }
 
-/// Applies the model policy. Returns the model and notices for the caller.
-pub(crate) fn resolve_model(
-    app: &SharedState,
-    requested: Option<&str>,
-) -> Result<(Option<ModelSpec>, Vec<String>, bool), ApiError> {
-    let config = &app.config;
-    let default = config
-        .models
-        .enforce
-        .then(|| config.model(&config.models.default))
-        .flatten();
-    let Some(name) = requested else {
-        return Ok((default, Vec::new(), false));
+/// A voice chosen for a request.
+pub(crate) struct ChosenVoice {
+    pub voice: Arc<Voice>,
+    pub notices: Vec<String>,
+    pub override_rejected: bool,
+}
+
+/// Applies the voice policy.
+pub(crate) fn resolve_voice(app: &SharedState, requested: Option<&str>) -> Result<ChosenVoice, ApiError> {
+    let default = || {
+        app.library.default_voice().ok_or_else(|| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "this server has no voices yet; try again when it has downloaded one",
+            )
+        })
     };
-    if !config.models.allow_request_override {
-        let notice = format!(
-            "The requested model '{name}' was not used: this server does not allow requests to override the model."
-        );
-        return Ok((default, vec![notice], true));
+    let Some(name) = requested.map(str::trim).filter(|n| !n.is_empty()) else {
+        return Ok(ChosenVoice {
+            voice: default()?,
+            notices: Vec::new(),
+            override_rejected: false,
+        });
+    };
+    if !app.config.voices.allow_request_override {
+        return Ok(ChosenVoice {
+            voice: default()?,
+            notices: vec![format!(
+                "The requested voice '{name}' was not used: this server does not allow requests to choose the voice."
+            )],
+            override_rejected: true,
+        });
     }
-    let allowed = config.allowed_models();
-    match allowed.iter().find(|m| m.name == name) {
-        Some(model) => Ok((Some(model.clone()), Vec::new(), false)),
+    match app.library.find(name) {
+        Some(voice) => Ok(ChosenVoice {
+            voice,
+            notices: Vec::new(),
+            override_rejected: false,
+        }),
         None => Err(ApiError::bad_request(format!(
-            "model '{name}' is not allowed on this server; allowed models: {}",
-            allowed.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", ")
+            "this server has no voice named '{name}'; GET /api/v1/voices lists its voices"
         ))),
     }
 }
 
-pub(crate) fn validate_language(language: Option<String>) -> Result<Option<String>, ApiError> {
-    match language {
-        None => Ok(None),
-        Some(l) if l == "auto" => Ok(None),
-        Some(l) if (2..=8).contains(&l.len()) && l.chars().all(|c| c.is_ascii_alphabetic() || c == '-') => Ok(Some(l)),
-        Some(l) => Err(ApiError::bad_request(format!("invalid language code '{l}'"))),
+/// Checks a number of a request.
+pub(crate) fn in_range(name: &str, value: Option<f32>, min: f32, max: f32) -> Result<Option<f32>, ApiError> {
+    match value {
+        Some(v) if !(min..=max).contains(&v) => {
+            Err(ApiError::bad_request(format!("{name} must be between {min} and {max}")))
+        }
+        v => Ok(v),
     }
+}
+
+/// Checks the text and prepares it for Piper.
+pub(crate) fn prepare_text(app: &SharedState, text: &str) -> Result<String, ApiError> {
+    let max = app.config.speech.max_text_chars;
+    let chars = text.chars().count();
+    if chars > max {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("the text has {chars} characters; this server accepts at most {max}"),
+        ));
+    }
+    let text = text::prepare(text);
+    if text.is_empty() {
+        return Err(ApiError::bad_request("the text contains nothing to say"));
+    }
+    Ok(text)
 }
 
 /// Checks the API token, its rate limit and its limit of active jobs.
@@ -275,66 +336,63 @@ fn authorize(app: &SharedState, headers: &HeaderMap) -> Result<Uuid, ApiError> {
     Ok(token_id)
 }
 
-/// A validated request, ready to be decoded and queued.
+/// A validated request, ready to be queued.
 pub(crate) struct Submission {
-    pub data: Vec<u8>,
-    pub file_name: Option<String>,
-    pub model: Option<ModelSpec>,
-    pub language: Option<String>,
-    pub translate: bool,
-    /// Whether the recording may be split across peers.
+    /// Prepared text.
+    pub text: String,
+    pub voice: ChosenVoice,
+    pub options: SpeechOptions,
+    /// Whether the text may be split across peers.
     pub split: bool,
+    /// Whether the caller gets the audio while it is produced.
+    pub stream: bool,
     pub peers: PeerFilter,
-    pub notices: Vec<String>,
-    pub override_rejected: bool,
 }
 
-/// Decodes the audio, splits long recordings and queues the job.
-pub(crate) async fn submit(
+/// Splits long texts and queues the job.
+pub(crate) fn submit(
     app: SharedState,
     token_id: Uuid,
     guard: ActiveJobGuard,
     started: Instant,
     created_at: i64,
     request: Submission,
-) -> Result<(JobContext, JobHandle), ApiError> {
-    let Submission {
-        data,
-        file_name,
-        model,
-        language,
-        translate,
-        split: split_allowed,
-        peers,
+) -> (JobContext, JobHandle) {
+    let ChosenVoice {
+        voice,
         notices,
         override_rejected,
-    } = request;
-    let pcm = tokio::task::spawn_blocking(move || audio::decode(data, file_name.as_deref()))
-        .await
-        .map_err(ApiError::internal)?
-        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
-    let duration_ms = pcm.duration_ms();
+    } = request.voice;
 
-    // Split long recordings across idle peers.
+    // Split long texts across idle peers.
     let split = &app.config.splitting;
-    let mut points = Vec::new();
-    if split.enabled && split_allowed && duration_ms >= split.min_duration_secs * 1000 {
-        let idle = app.scheduler.idle_peers_for(model.as_ref(), &peers);
-        let by_length = (duration_ms / 1000 / split.min_part_secs) as usize;
-        let parts = idle.min(split.max_parts).min(by_length);
-        if parts >= 2 {
-            points = audio::split_points(&pcm.samples, parts);
-        }
+    let chars = request.text.chars().count();
+    let mut parts = 1;
+    if split.enabled && request.split && chars >= split.min_chars {
+        let idle = app.scheduler.idle_peers_for(&voice.spec, &request.peers);
+        parts = idle.min(split.max_parts).min(chars / split.min_part_chars);
     }
+    let parts = if parts >= 2 {
+        text::split(&request.text, parts, split.min_part_chars)
+    } else {
+        vec![request.text]
+    };
 
-    let handle = Job::create(model.clone(), language, translate, pcm.samples, &points, peers);
+    let handle = Job::create(JobSpec {
+        voice: voice.spec.clone(),
+        options: request.options,
+        parts,
+        stream: request.stream,
+        peers: request.peers,
+    });
     let job = handle.job.clone();
+    // The text itself is never logged.
     info!(
         job = %job.id,
         token = %token_id,
-        duration_s = duration_ms / 1000,
+        chars,
         parts = job.parts.len(),
-        model = model.as_ref().map_or("peer default", |m| m.name.as_str()),
+        voice = %job.voice.name,
         "job queued"
     );
     app.scheduler.submit(job);
@@ -344,53 +402,72 @@ pub(crate) async fn submit(
         token_id,
         created_at,
         started,
+        language: voice.language.clone(),
         notices,
         override_rejected,
-        guard,
+        _guard: guard,
     };
-    Ok((context, handle))
+    (context, handle)
 }
 
-/// `POST /api/v1/transcriptions`
-pub async fn transcribe(
+/// `POST /api/v1/speech`
+pub async fn speak(
     State(app): State<SharedState>,
     headers: HeaderMap,
-    multipart: Multipart,
+    body: Result<Json<SpeechRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let started = Instant::now();
     let created_at = crate::db::now();
     let key = kept::job_id(&headers)?;
-    // A kept job takes its slot only once it is known to be new: a retried upload must
+    // A kept job takes its slot only once it is known to be new: a retried request must
     // not be refused for the slot its own first attempt holds.
     let (token_id, guard) = match key {
         None => admit(&app, &headers).map(|(token_id, guard)| (token_id, Some(guard)))?,
         Some(_) => (authorize(&app, &headers)?, None),
     };
 
-    let mut fields = read_fields(multipart).await?;
+    let request = json_body(body)?;
     let (peers, peer_notices) = resolve_peers(
         app.config.api.allow_peer_selection,
-        std::mem::take(&mut fields.peer),
-        std::mem::take(&mut fields.exclude_peer),
-        fields.peer_mode.as_deref(),
+        request.peer.into_vec(),
+        request.exclude_peer.into_vec(),
+        request.peer_mode.as_deref(),
     )?;
-    let (data, file_name) = fields
-        .file
-        .ok_or_else(|| ApiError::bad_request("the 'file' field is required"))?;
-    let format = match fields.format.as_deref() {
-        None => OutputFormat::Json,
-        Some(f) => {
-            OutputFormat::parse(f).ok_or_else(|| ApiError::bad_request("format must be json, text, srt or vtt"))?
-        }
+    let format = match request.format.as_deref() {
+        None => AudioFormat::Wav,
+        Some(f) => AudioFormat::parse(f)
+            .ok_or_else(|| ApiError::bad_request(format!("format must be {}", AudioFormat::NAMES)))?,
     };
-    let language = validate_language(fields.language)?;
-    let (model, mut notices, override_rejected) = resolve_model(&app, fields.model.as_deref())?;
-    notices.extend(peer_notices);
+    let mut voice = resolve_voice(&app, request.voice.as_deref())?;
+    voice.notices.extend(peer_notices);
+    let speaker = match request.speaker {
+        // Belongs to the voice that is not used.
+        _ if voice.override_rejected => None,
+        None => None,
+        Some(Speaker::Number(n)) => Some(voice.voice.speaker(&n.to_string()).map_err(ApiError::bad_request)?),
+        Some(Speaker::Name(name)) => Some(voice.voice.speaker(&name).map_err(ApiError::bad_request)?),
+    };
+    let silence = request
+        .sentence_silence_ms
+        .unwrap_or(app.config.speech.sentence_silence_ms);
+    if silence > MAX_SENTENCE_SILENCE_MS {
+        return Err(ApiError::bad_request(format!(
+            "sentence_silence_ms must be at most {MAX_SENTENCE_SILENCE_MS}"
+        )));
+    }
+    let options = SpeechOptions {
+        speaker,
+        length_scale: in_range("speed", request.speed, 0.25, 4.0)?.map(|s| 1.0 / s),
+        noise_scale: in_range("noise_scale", request.noise_scale, 0.0, 2.0)?,
+        noise_w_scale: in_range("noise_w_scale", request.noise_w_scale, 0.0, 2.0)?,
+        sentence_silence_ms: silence,
+    };
+    let text = prepare_text(&app, &request.text)?;
 
     if let Some(key) = key
         && let Some(existing) = app.kept.find_own(token_id, key)?
     {
-        return Ok(kept_answer(existing, fields.stream));
+        return Ok(kept_answer(&existing));
     }
     let guard = match guard {
         Some(guard) => guard,
@@ -400,45 +477,36 @@ pub async fn transcribe(
         None => None,
         Some(key) => match app.kept.register(token_id, key)? {
             (job, true) => Some(job),
-            // Another upload with this id got there first.
-            (job, false) => return Ok(kept_answer(job, fields.stream)),
+            // Another request with this id got there first.
+            (job, false) => return Ok(kept_answer(&job)),
         },
     };
 
     let submission = Submission {
-        data,
-        file_name,
-        model,
-        language,
-        translate: fields.translate,
-        split: fields.split != Some(false),
+        text,
+        voice,
+        options,
+        split: request.split != Some(false),
+        stream: request.stream && kept_job.is_none(),
         peers,
-        notices,
-        override_rejected,
     };
-    let submitted = submit(app, token_id, guard, started, created_at, submission).await;
-    let (context, handle) = match (submitted, kept_job) {
-        (Ok(submitted), None) => submitted,
-        (Ok((context, handle)), Some(job)) => {
-            if job.has_ended() {
-                // Stopped while its audio was being decoded.
-                handle.job.fail(kept::STOPPED.to_string());
-            }
-            keep(context, handle, job.clone());
-            return Ok(kept_answer(job, fields.stream));
-        }
-        (Err(e), job) => {
-            // A retry of an unreadable file gets the same answer.
-            if let Some(job) = job {
-                job.end(Err(e.message.clone()));
-            }
-            return Err(e);
-        }
-    };
-    if fields.stream {
-        Ok(stream_response(context, handle).into_response())
+    let (context, handle) = submit(app, token_id, guard, started, created_at, submission);
+    if let Some(job) = kept_job {
+        keep(context, handle, job.clone(), format);
+        return Ok(kept_answer(&job));
+    }
+    let rate = handle.job.voice.sample_rate;
+    if request.stream {
+        let encoder = Encoder::new(format, rate).map_err(ApiError::internal)?;
+        stream_response(context, handle, encoder, format.content_type(rate)).await
     } else {
-        wait_response(context, handle, format).await
+        wait_response(
+            context,
+            handle,
+            move |pcm| encode::encode(format, rate, pcm),
+            format.content_type(rate),
+        )
+        .await
     }
 }
 
@@ -447,102 +515,200 @@ pub(crate) struct JobContext {
     token_id: Uuid,
     created_at: i64,
     started: Instant,
+    language: String,
     notices: Vec<String>,
     override_rejected: bool,
-    guard: ActiveJobGuard,
+    /// Holds the token's job slot until the job is over.
+    _guard: ActiveJobGuard,
 }
 
 impl JobContext {
-    pub(crate) fn notices(&self) -> &[String] {
-        &self.notices
-    }
-
-    pub(crate) fn finish(&self, job: &Arc<Job>, outcome: &Result<FinalTranscript, String>) {
+    pub(crate) fn finish(&self, job: &Arc<Job>, outcome: Result<u64, &str>) {
         let total_ms = self.started.elapsed().as_millis() as u64;
+        let audio_ms = outcome.map_or(0, |samples| duration_ms(samples, job.voice.sample_rate));
+        match outcome {
+            Ok(_) => info!(job = %job.id, audio_ms, total_ms, "job finished"),
+            Err(e) => warn!(job = %job.id, error = %e, "job failed"),
+        }
         let record = JobRecord {
             id: job.id,
             api_token_id: self.token_id,
             created_at: self.created_at,
             status: if outcome.is_ok() { "done" } else { "failed" },
-            model: job.model.as_ref().map(|m| m.name.clone()),
-            language: outcome.as_ref().ok().map(|t| t.language.clone()),
-            audio_ms: job.audio_ms,
-            words: outcome.as_ref().ok().map(|t| t.words as u64),
+            voice: job.voice.name.clone(),
+            language: self.language.clone(),
+            text_chars: job.text_chars,
+            audio_ms,
             parts: job.parts.len(),
             queue_ms: job.queue_time().map(|d| d.as_millis() as u64),
             total_ms,
             override_rejected: self.override_rejected,
-            error: outcome.as_ref().err().cloned(),
+            error: outcome.err().map(str::to_string),
         };
-        match outcome {
-            Ok(t) => info!(job = %job.id, words = t.words, total_ms, language = %t.language, "job finished"),
-            Err(e) => warn!(job = %job.id, error = %e, "job failed"),
-        }
         if let Err(e) = self.app.db.record_job(&record) {
             warn!("storing job statistics failed: {e:#}");
         }
     }
-}
 
-pub(crate) fn assemble(job: &Job, results: Vec<TranscriptResult>, notices: Vec<String>) -> FinalTranscript {
-    // The language most parts agree on.
-    let mut languages: Vec<&str> = results
-        .iter()
-        .map(|r| r.language.as_str())
-        .filter(|l| !l.is_empty())
-        .collect();
-    languages.sort_unstable();
-    let language = languages
-        .chunk_by(|a, b| a == b)
-        .max_by_key(|group| group.len())
-        .and_then(|group| group.first())
-        .map_or_else(String::new, |l| (*l).to_string());
-    let segments = results.into_iter().flat_map(|r| r.segments).collect();
-    FinalTranscript::new(
-        job.id,
-        segments,
-        language,
-        job.model.as_ref().map(|m| m.name.clone()),
-        job.audio_ms,
-        job.parts.len(),
-        notices,
-    )
-}
-
-/// Waits for the job, records its statistics and releases the token's job slot.
-pub(crate) async fn wait_for(context: JobContext, handle: JobHandle) -> Result<FinalTranscript, String> {
-    let JobHandle { job, outcome, .. } = handle;
-    // If the caller disconnects, this future is dropped and the job is cancelled.
-    let cancel_on_drop = job.cancel.clone().drop_guard();
-    let outcome = outcome
-        .await
-        .unwrap_or_else(|_| Err("the job was cancelled".to_string()));
-    cancel_on_drop.disarm();
-    let transcript = outcome.map(|results| assemble(&job, results, context.notices.clone()));
-    context.finish(&job, &transcript);
-    transcript
-}
-
-/// Adds one `X-VerbaRelay-Notice` header per notice.
-pub(crate) fn notice_headers(response: &mut Response, notices: &[String]) {
-    for notice in notices {
-        if let Ok(value) = HeaderValue::from_str(notice) {
-            response.headers_mut().append("x-verbarelay-notice", value);
+    /// Headers that describe the job on every audio response.
+    fn describe(&self, response: &mut Response, job: &Job) {
+        let headers = response.headers_mut();
+        let mut add = |name: &'static str, value: &str| {
+            // Not `from_str`: names such as "pt_PT-tugão-medium" are not ASCII.
+            if let Ok(value) = HeaderValue::from_bytes(value.as_bytes()) {
+                headers.append(name, value);
+            }
+        };
+        add("x-phonarelay-job", &job.id.to_string());
+        add("x-phonarelay-voice", &job.voice.name);
+        for notice in &self.notices {
+            add("x-phonarelay-notice", notice);
         }
     }
 }
 
-async fn wait_response(context: JobContext, handle: JobHandle, format: OutputFormat) -> Result<Response, ApiError> {
-    let transcript = wait_for(context, handle)
+const CANCELLED: &str = "the job was cancelled";
+
+fn bad_gateway(error: String) -> ApiError {
+    ApiError::new(StatusCode::BAD_GATEWAY, error)
+}
+
+/// Waits for the whole speech and answers with it as one file.
+pub(crate) async fn wait_response(
+    context: JobContext,
+    handle: JobHandle,
+    encode: impl FnOnce(&[i16]) -> anyhow::Result<Vec<u8>> + Send + 'static,
+    content_type: String,
+) -> Result<Response, ApiError> {
+    let JobHandle { job, outcome, .. } = handle;
+    // If the caller disconnects, this future is dropped and the job is cancelled.
+    let cancel_on_drop = job.cancel.clone().drop_guard();
+    let outcome = outcome.await.unwrap_or_else(|_| Err(CANCELLED.to_string()));
+    cancel_on_drop.disarm();
+    context.finish(&job, outcome.as_ref().map(|s| s.samples).map_err(String::as_str));
+    let Speech { pcm, samples } = outcome.map_err(bad_gateway)?;
+    let audio = tokio::task::spawn_blocking(move || encode(&pcm))
         .await
-        .map_err(|e| ApiError::new(axum::http::StatusCode::BAD_GATEWAY, e))?;
+        .map_err(ApiError::internal)?
+        .map_err(|e| ApiError::internal(format!("{e:#}")))?;
+    let duration = duration_ms(samples, job.voice.sample_rate).to_string();
     let mut response = (
-        [(header::CONTENT_TYPE, format.content_type())],
-        transcript.render(format),
+        [
+            (header::CONTENT_TYPE.as_str(), content_type),
+            ("x-phonarelay-duration-ms", duration),
+        ],
+        audio,
     )
         .into_response();
-    if format != OutputFormat::Json {
-        notice_headers(&mut response, &transcript.notices);
+    context.describe(&mut response, &job);
+    Ok(response)
+}
+
+/// A piece of encoded audio, or why there is no more.
+type AudioItem = Result<Bytes, String>;
+
+/// Starts encoding a streamed job. The receiver gets the encoded audio piece by piece and
+/// closes after the last one; dropping it cancels the job.
+pub(crate) fn encode_live(context: JobContext, handle: JobHandle, encoder: Encoder) -> mpsc::Receiver<AudioItem> {
+    let (tx, rx) = mpsc::channel::<AudioItem>(16);
+    let JobHandle {
+        job,
+        mut events,
+        mut outcome,
+    } = handle;
+    tokio::spawn(async move {
+        let _cancel_on_drop = job.cancel.clone().drop_guard();
+        // Empty only while a piece is being encoded, and if that ever panicked.
+        let mut encoder = Some(encoder);
+        let mut result: Option<Result<Speech, String>> = None;
+        let ended = loop {
+            // Everything that is ready goes out before the end is looked at.
+            let event = tokio::select! {
+                biased;
+                () = tx.closed() => break Err("the client disconnected".to_string()),
+                event = events.recv() => match event {
+                    Some(event) => event,
+                    // Closed below, and everything was sent.
+                    None => break Ok(result.and_then(Result::ok).map_or(0, |s| s.samples)),
+                },
+                end = &mut outcome, if result.is_none() => {
+                    result = Some(end.unwrap_or_else(|_| Err(CANCELLED.to_string())));
+                    match &result {
+                        Some(Err(e)) => break Err(e.clone()),
+                        _ => {
+                            // The audio was queued before the outcome was sent.
+                            events.close();
+                            continue;
+                        }
+                    }
+                }
+            };
+            let JobEvent::Audio(pcm) = event else { continue };
+            // Encoding a long sentence takes a moment; keep it off the async threads.
+            let Some(mut current) = encoder.take() else {
+                break Err("the encoder stopped".to_string());
+            };
+            let encoded = tokio::task::spawn_blocking(move || {
+                let out = current.push(&pcm);
+                (current, out)
+            })
+            .await;
+            let out = match encoded {
+                Ok((back, out)) => {
+                    encoder = Some(back);
+                    out.map_err(|e| format!("{e:#}"))
+                }
+                Err(e) => break Err(e.to_string()),
+            };
+            match out {
+                Ok(bytes) if bytes.is_empty() => {}
+                Ok(bytes) => {
+                    if tx.send(Ok(bytes.into())).await.is_err() {
+                        break Err("the client disconnected".to_string());
+                    }
+                }
+                Err(e) => break Err(e),
+            }
+        };
+        context.finish(&job, ended.as_ref().copied().map_err(String::as_str));
+        let last = match ended {
+            Ok(_) => tokio::task::spawn_blocking(move || encoder.map_or_else(|| Ok(Vec::new()), Encoder::finish))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| format!("{e:#}"))),
+            Err(e) => Err(e),
+        };
+        if last.as_ref().is_ok_and(Vec::is_empty) {
+            return;
+        }
+        let _ = tx.send(last.map(Bytes::from)).await;
+    });
+    rx
+}
+
+/// Answers with the audio while it is produced.
+pub(crate) async fn stream_response(
+    context: JobContext,
+    handle: JobHandle,
+    encoder: Encoder,
+    content_type: String,
+) -> Result<Response, ApiError> {
+    let job = handle.job.clone();
+    let mut response = ().into_response();
+    context.describe(&mut response, &job);
+    let mut audio = encode_live(context, handle, encoder);
+    // Until the first audio is there, a failure can still be a proper error response.
+    let first = match audio.recv().await {
+        Some(Err(e)) => return Err(bad_gateway(e)),
+        first => first,
+    };
+    let rest = ReceiverStream::new(audio);
+    let body = tokio_stream::iter(first)
+        .chain(rest)
+        .map(|item| item.map_err(std::io::Error::other));
+    *response.body_mut() = Body::from_stream(body);
+    if let Ok(value) = HeaderValue::from_str(&content_type) {
+        response.headers_mut().insert(header::CONTENT_TYPE, value);
     }
     Ok(response)
 }
@@ -555,25 +721,24 @@ fn sse_event(name: &str, data: Value) -> Event {
 fn queued_data(job: &Job, notices: &[String]) -> Value {
     json!({
         "job_id": job.id,
-        "duration_ms": job.audio_ms,
+        "voice": job.voice.name,
+        "text_chars": job.text_chars,
         "parts": job.parts.len(),
         "notices": notices,
     })
 }
 
-/// An `assigned` or `segment` event's name and data.
-fn job_event(event: JobEvent) -> (&'static str, Value) {
+/// A progress event's name and data.
+fn job_event(event: JobEvent) -> Option<(&'static str, Value)> {
     match event {
-        JobEvent::Assigned { part, peer } => ("assigned", json!({ "part": part, "peer": peer })),
-        JobEvent::Segment { part, segment } => (
-            "segment",
-            json!({ "part": part, "start_ms": segment.start_ms, "end_ms": segment.end_ms, "text": segment.text }),
-        ),
+        JobEvent::Assigned { part, peer } => Some(("assigned", json!({ "part": part, "peer": peer }))),
+        JobEvent::PartDone { part, audio_ms } => Some(("part_done", json!({ "part": part, "audio_ms": audio_ms }))),
+        JobEvent::Audio(_) => None,
     }
 }
 
 /// Runs a kept job to the end, whoever is listening, and records what it reports.
-fn keep(context: JobContext, handle: JobHandle, kept: Arc<KeptJob>) {
+fn keep(context: JobContext, handle: JobHandle, kept: Arc<KeptJob>, format: AudioFormat) {
     tokio::spawn(async move {
         let JobHandle {
             job,
@@ -588,36 +753,48 @@ fn keep(context: JobContext, handle: JobHandle, kept: Arc<KeptJob>) {
         let result = loop {
             tokio::select! {
                 Some(event) = events.recv() => {
-                    let (name, data) = job_event(event);
-                    kept.push(name, data);
+                    if let Some((name, data)) = job_event(event) {
+                        kept.push(name, data);
+                    }
                 }
-                result = &mut outcome => break result.unwrap_or_else(|_| Err("the job was cancelled".to_string())),
+                result = &mut outcome => break result.unwrap_or_else(|_| Err(CANCELLED.to_string())),
             }
         };
         while let Ok(event) = events.try_recv() {
-            let (name, data) = job_event(event);
-            kept.push(name, data);
+            if let Some((name, data)) = job_event(event) {
+                kept.push(name, data);
+            }
         }
-        let transcript = result.map(|results| assemble(&job, results, context.notices.clone()));
-        context.finish(&job, &transcript);
+        context.finish(&job, result.as_ref().map(|s| s.samples).map_err(String::as_str));
+        let rate = job.voice.sample_rate;
+        let outcome = match result {
+            Ok(Speech { pcm, samples }) => tokio::task::spawn_blocking(move || encode::encode(format, rate, &pcm))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| format!("{e:#}")))
+                .map(|audio| KeptAudio {
+                    details: json!({
+                        "voice": job.voice.name,
+                        "duration_ms": duration_ms(samples, rate),
+                        "sample_rate": rate,
+                        "content_type": format.content_type(rate),
+                        "size": audio.len(),
+                        "parts": job.parts.len(),
+                        "notices": context.notices,
+                    }),
+                    content_type: format.content_type(rate),
+                    audio: audio.into(),
+                }),
+            Err(e) => Err(e),
+        };
         info!(job = %job.id, kept = %kept.id, "kept job ended");
-        kept.end(transcript);
-        drop(context.guard);
+        kept.end(outcome);
     });
 }
 
-/// The answer to an upload of a kept job: its event stream with `stream=true`, else its
-/// state right away (202).
-fn kept_answer(job: Arc<KeptJob>, stream: bool) -> Response {
-    if stream {
-        let (tx, rx) = mpsc::channel::<Event>(64);
-        tokio::spawn(follow(job, tx));
-        Sse::new(ReceiverStream::new(rx).map(Ok::<_, Infallible>))
-            .keep_alive(KeepAlive::default())
-            .into_response()
-    } else {
-        (StatusCode::ACCEPTED, Json(job.summary())).into_response()
-    }
+/// The answer to a request for a kept job: its state right away.
+fn kept_answer(job: &KeptJob) -> Response {
+    (StatusCode::ACCEPTED, Json(job.summary())).into_response()
 }
 
 /// Sends a kept job's events from the first, then live, until it ends or the caller goes.
@@ -650,9 +827,9 @@ pub struct JobQuery {
     wait: Option<String>,
 }
 
-/// `GET /api/v1/transcriptions/{id}`: a kept job's state and, once done, its transcript.
+/// `GET /api/v1/speech/{id}`: a kept job's state and, once done, details of its audio.
 /// With `wait=true` the answer comes when the job has ended (or after an hour without
-/// the upload arriving: `"status": "unknown"`), preceded by a space every 15 seconds.
+/// the request arriving: `"status": "unknown"`), preceded by a space every 15 seconds.
 pub async fn job(
     State(app): State<SharedState>,
     headers: HeaderMap,
@@ -696,7 +873,35 @@ pub async fn job(
         .into_response())
 }
 
-/// `DELETE /api/v1/transcriptions/{id}`: stops a kept job. 204 when it was stopped, 200
+/// `GET /api/v1/speech/{id}/audio`: a kept job's audio. While it is not done, 409, or with
+/// `wait=true` the answer comes when it is.
+pub async fn job_audio(
+    State(app): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(query): Query<JobQuery>,
+) -> Result<Response, ApiError> {
+    let token_id = authorize(&app, &headers)?;
+    let wait = query.wait.as_deref().map(parse_bool).transpose()?.unwrap_or(false);
+    let job = if wait {
+        app.kept
+            .wait_for(token_id, id, Instant::now() + kept::ARRIVAL_WAIT)
+            .await
+    } else {
+        app.kept.find(token_id, id)
+    };
+    let job = job.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, NO_SUCH_JOB))?;
+    if wait {
+        job.ended().await;
+    }
+    match job.audio() {
+        None => Err(ApiError::new(StatusCode::CONFLICT, "the job is not done yet")),
+        Some(Err(e)) => Err(bad_gateway(e)),
+        Some(Ok(audio)) => Ok(([(header::CONTENT_TYPE, audio.content_type)], audio.audio).into_response()),
+    }
+}
+
+/// `DELETE /api/v1/speech/{id}`: stops a kept job. 204 when it was stopped, 200
 /// with its state when it had already ended.
 pub async fn stop_job(
     State(app): State<SharedState>,
@@ -716,8 +921,8 @@ pub async fn stop_job(
     }
 }
 
-/// `GET /api/v1/transcriptions/{id}/events`: a kept job's event stream from the start,
-/// then live. Waits for the upload to arrive, at most an hour.
+/// `GET /api/v1/speech/{id}/events`: a kept job's event stream from the start,
+/// then live. Waits for the request to arrive, at most an hour.
 pub async fn job_events(
     State(app): State<SharedState>,
     headers: HeaderMap,
@@ -742,62 +947,6 @@ pub async fn job_events(
         .into_response())
 }
 
-fn stream_response(
-    context: JobContext,
-    handle: JobHandle,
-) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
-    let (tx, rx) = mpsc::channel::<Event>(64);
-    let JobHandle {
-        job,
-        mut events,
-        mut outcome,
-    } = handle;
-
-    tokio::spawn(async move {
-        let send = |event: Event| {
-            let tx = tx.clone();
-            async move { tx.send(event).await.is_ok() }
-        };
-        let mut alive = send(sse_event("queued", queued_data(&job, &context.notices))).await;
-        for notice in &context.notices {
-            alive &= send(sse_event("notice", json!({ "message": notice }))).await;
-        }
-
-        let forward = |event: JobEvent| {
-            let (name, data) = job_event(event);
-            sse_event(name, data)
-        };
-
-        let result = loop {
-            if !alive {
-                break Err("the client disconnected".to_string());
-            }
-            tokio::select! {
-                Some(event) = events.recv() => alive = send(forward(event)).await,
-                result = &mut outcome => break result.unwrap_or_else(|_| Err("the job was cancelled".to_string())),
-                () = tx.closed() => alive = false,
-            }
-        };
-        if !alive {
-            job.cancel.cancel();
-        }
-        // Segments that arrived together with the final result.
-        while let Ok(event) = events.try_recv() {
-            send(forward(event)).await;
-        }
-
-        let transcript = result.map(|results| assemble(&job, results, context.notices.clone()));
-        context.finish(&job, &transcript);
-        match &transcript {
-            Ok(t) => send(sse_event("done", serde_json::to_value(t).unwrap_or_default())).await,
-            Err(e) => send(sse_event("error", json!({ "error": e }))).await,
-        };
-        drop(context.guard);
-    });
-
-    Sse::new(ReceiverStream::new(rx).map(Ok)).keep_alive(KeepAlive::default())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -807,7 +956,7 @@ mod tests {
     use crate::app::AppState;
     use crate::config::ServerConfig;
     use crate::db::Db;
-    use crate::formats::FinalTranscript;
+    use crate::library::tests::test_library;
     use crate::scheduler::Scheduler;
 
     /// App state with one API token; returns the headers that use it and its id.
@@ -815,14 +964,15 @@ mod tests {
         let config: ServerConfig = toml::from_str(crate::config::EXAMPLE_CONFIG).unwrap();
         let config = Arc::new(config);
         let db = Arc::new(Db::open_in_memory().unwrap());
-        let scheduler = Scheduler::new(config.clone(), db.clone());
-        let state = AppState::new(config, db, scheduler);
+        let (_dir, library) = test_library();
+        let scheduler = Scheduler::new(config.clone(), db.clone(), library.clone());
+        let state = AppState::new(config, db, scheduler, library);
         let (headers, id) = add_token(&state, name);
         (state, headers, id)
     }
 
     fn add_token(state: &SharedState, name: &str) -> (HeaderMap, Uuid) {
-        let token = format!("vr_test_{name}");
+        let token = format!("pr_test_{name}");
         let id = Uuid::new_v4();
         state
             .db
@@ -839,13 +989,34 @@ mod tests {
         })
     }
 
-    fn transcript() -> FinalTranscript {
-        let segment = verbarelay_protocol::transcript::Segment {
-            start_ms: 0,
-            end_ms: 900,
-            text: " Hallo.".into(),
+    fn audio() -> KeptAudio {
+        KeptAudio {
+            details: json!({ "voice": "tiny", "duration_ms": 1000 }),
+            content_type: "audio/wav".into(),
+            audio: Bytes::from_static(b"RIFF"),
+        }
+    }
+
+    fn submitted(app: &SharedState, token_id: Uuid, stream: bool, notices: Vec<String>) -> (JobContext, JobHandle) {
+        let guard = ActiveJobGuard::acquire(app, token_id).unwrap();
+        let mut voice = resolve_voice(app, None).unwrap();
+        voice.notices = notices;
+        let submission = Submission {
+            text: "Hello.".into(),
+            voice,
+            options: SpeechOptions::default(),
+            split: true,
+            stream,
+            peers: PeerFilter::default(),
         };
-        FinalTranscript::new(Uuid::nil(), vec![segment], "de".into(), None, 1000, 1, vec![])
+        submit(
+            app.clone(),
+            token_id,
+            guard,
+            Instant::now(),
+            crate::db::now(),
+            submission,
+        )
     }
 
     async fn text(response: Response) -> String {
@@ -875,10 +1046,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn waiting_covers_an_upload_still_on_its_way() {
+    async fn waiting_covers_a_request_still_on_its_way() {
         let (app, headers, token_id) = state_with_token("phone");
         let id = Uuid::new_v4();
-        // The result is asked for before the upload has arrived, as a phone does when it
+        // The result is asked for before the request has arrived, as a phone does when it
         // hands both to its background transfer service at once.
         let response = job(State(app.clone()), headers, Path(id), query(Some("true")))
             .await
@@ -888,7 +1059,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let (kept, _) = app.kept.register(token_id, id).unwrap();
         kept.push("assigned", json!({ "part": 0, "peer": "desk" }));
-        kept.end(Ok(transcript()));
+        kept.end(Ok(audio()));
         let body = tokio::time::timeout(Duration::from_secs(5), body)
             .await
             .unwrap()
@@ -897,7 +1068,7 @@ mod tests {
         assert!(body.starts_with(' '), "{body:?}");
         let summary: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(summary["status"], "done");
-        assert_eq!(summary["transcript"]["text"], "Hallo.");
+        assert_eq!(summary["speech"]["voice"], "tiny");
     }
 
     #[tokio::test]
@@ -905,12 +1076,12 @@ mod tests {
         let (app, headers, token_id) = state_with_token("phone");
         let id = Uuid::new_v4();
         let (kept, _) = app.kept.register(token_id, id).unwrap();
-        kept.push("queued", json!({ "duration_ms": 1000, "parts": 1, "notices": [] }));
+        kept.push("queued", json!({ "parts": 1, "notices": [] }));
         kept.push("assigned", json!({ "part": 0, "peer": "desk" }));
         let response = job_events(State(app), headers, Path(id)).await.unwrap();
         let body = tokio::spawn(text(response));
         tokio::time::sleep(Duration::from_millis(50)).await;
-        kept.end(Ok(transcript()));
+        kept.end(Ok(audio()));
         let body = tokio::time::timeout(Duration::from_secs(5), body)
             .await
             .unwrap()
@@ -923,19 +1094,9 @@ mod tests {
     async fn a_kept_job_runs_without_a_listener_and_frees_its_slot() {
         let (app, _, token_id) = state_with_token("phone");
         let (kept, _) = app.kept.register(token_id, Uuid::new_v4()).unwrap();
-        let guard = ActiveJobGuard::acquire(&app, token_id).unwrap();
-        let context = JobContext {
-            app: app.clone(),
-            token_id,
-            created_at: crate::db::now(),
-            started: Instant::now(),
-            notices: vec!["a notice".into()],
-            override_rejected: false,
-            guard,
-        };
-        let handle = Job::create(None, None, false, vec![0; 16_000], &[], PeerFilter::default());
+        let (context, handle) = submitted(&app, token_id, false, vec!["a notice".into()]);
         let job = handle.job.clone();
-        keep(context, handle, kept.clone());
+        keep(context, handle, kept.clone(), AudioFormat::Wav);
         tokio::time::sleep(Duration::from_millis(50)).await;
         // Nobody follows it, and still nothing cancels it.
         assert!(!job.cancel.is_cancelled());
@@ -956,19 +1117,9 @@ mod tests {
         let (app, headers, token_id) = state_with_token("phone");
         let id = Uuid::new_v4();
         let (kept, _) = app.kept.register(token_id, id).unwrap();
-        let guard = ActiveJobGuard::acquire(&app, token_id).unwrap();
-        let context = JobContext {
-            app: app.clone(),
-            token_id,
-            created_at: crate::db::now(),
-            started: Instant::now(),
-            notices: vec![],
-            override_rejected: false,
-            guard,
-        };
-        let handle = Job::create(None, None, false, vec![0; 16_000], &[], PeerFilter::default());
+        let (context, handle) = submitted(&app, token_id, false, vec![]);
         let job = handle.job.clone();
-        keep(context, handle, kept.clone());
+        keep(context, handle, kept.clone(), AudioFormat::Wav);
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         let response = stop_job(State(app.clone()), headers.clone(), Path(id)).await.unwrap();
@@ -981,7 +1132,10 @@ mod tests {
         assert_eq!(again.status(), StatusCode::OK);
         assert_eq!(kept.status(), kept::Status::Failed);
         assert_eq!(kept.summary()["error"], kept::STOPPED);
-        // The audio is not kept for the hour after the end.
+        // The dispatcher forgets it too.
+        tokio::spawn(app.scheduler.clone().run());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The text is not kept for the hour after the end.
         assert_eq!(Arc::strong_count(&job), 1);
     }
 
@@ -995,10 +1149,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_upload_answers_from_the_kept_job() {
+    async fn a_request_answers_from_the_kept_job() {
         let (app, _, token_id) = state_with_token("phone");
         let (kept, _) = app.kept.register(token_id, Uuid::new_v4()).unwrap();
-        let response = kept_answer(kept.clone(), false);
+        let response = kept_answer(&kept);
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         let summary: Value = serde_json::from_str(&text(response).await).unwrap();
         assert_eq!(summary["id"], kept.id.to_string());
@@ -1029,5 +1183,114 @@ mod tests {
         let (filter, notices) = resolve_peers(true, vec![], names(&["b"]), Some("prefer")).unwrap();
         assert!(!filter.prefer);
         assert!(notices[0].contains("peer_mode was ignored"), "{notices:?}");
+    }
+
+    #[tokio::test]
+    async fn kept_audio_is_served_once_it_is_there() {
+        let (app, headers, token_id) = state_with_token("phone");
+        let id = Uuid::new_v4();
+        let (kept, _) = app.kept.register(token_id, id).unwrap();
+        let early = job_audio(State(app.clone()), headers.clone(), Path(id), query(None)).await;
+        assert_eq!(early.unwrap_err().status, StatusCode::CONFLICT);
+        kept.end(Ok(audio()));
+        let response = job_audio(State(app), headers, Path(id), query(Some("true")))
+            .await
+            .unwrap();
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "audio/wav");
+        assert_eq!(text(response).await, "RIFF");
+    }
+
+    #[tokio::test]
+    async fn a_failure_before_any_audio_is_an_error_response() {
+        let (app, _, token_id) = state_with_token("phone");
+        let (context, handle) = submitted(&app, token_id, true, vec![]);
+        handle.job.fail("no peer".into());
+        let encoder = Encoder::new(AudioFormat::Pcm, 22_050).unwrap();
+        let error = stream_response(context, handle, encoder, "audio/pcm".into())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (error.status, error.message.as_str()),
+            (StatusCode::BAD_GATEWAY, "no peer")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_caller_that_leaves_cancels_a_streamed_job() {
+        let (app, _, token_id) = state_with_token("phone");
+        let (context, handle) = submitted(&app, token_id, true, vec![]);
+        let job = handle.job.clone();
+        drop(encode_live(
+            context,
+            handle,
+            Encoder::new(AudioFormat::Pcm, 22_050).unwrap(),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), job.cancel.cancelled())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(app.active_jobs.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bad_requests_are_explained() {
+        let (app, headers, _) = state_with_token("phone");
+        for (body, status, part) in [
+            (json!({ "text": " ... " }), 400, "nothing to say"),
+            (json!({ "text": "a".repeat(100_001) }), 413, "at most 100000"),
+            (json!({ "text": "a", "voice": "nope" }), 400, "no voice named 'nope'"),
+            (json!({ "text": "a", "speed": 9 }), 400, "speed must be"),
+            (json!({ "text": "a", "speaker": 3 }), 400, "only one speaker"),
+            (json!({ "text": "a", "format": "aac" }), 400, "format must be"),
+        ] {
+            let request = serde_json::from_value(body).unwrap();
+            let error = speak(State(app.clone()), headers.clone(), Ok(Json(request)))
+                .await
+                .unwrap_err();
+            assert_eq!(error.status.as_u16(), status, "{}", error.message);
+            assert!(error.message.contains(part), "{}", error.message);
+        }
+        assert!(app.active_jobs.lock().unwrap().is_empty());
+        let typo = serde_json::from_value::<SpeechRequest>(json!({ "text": "a", "voise": "x" }));
+        assert!(typo.unwrap_err().to_string().contains("voise"));
+        let request: SpeechRequest =
+            serde_json::from_value(json!({ "text": "a", "speaker": "p2", "peer": "x", "exclude_peer": ["a", " "] }))
+                .unwrap();
+        assert_eq!(request.peer.into_vec(), ["x"]);
+        assert_eq!(request.exclude_peer.into_vec(), ["a"]);
+    }
+
+    #[tokio::test]
+    async fn a_locked_voice_is_replaced_with_a_notice() {
+        let (app, ..) = state_with_token("phone");
+        assert_eq!(resolve_voice(&app, Some("alloy")).unwrap().voice.spec.name, "other");
+        let mut config = (*app.config).clone();
+        config.voices.allow_request_override = false;
+        let app = AppState::new(
+            Arc::new(config),
+            app.db.clone(),
+            app.scheduler.clone(),
+            app.library.clone(),
+        );
+        let chosen = resolve_voice(&app, Some("other")).unwrap();
+        assert_eq!(chosen.voice.spec.name, "tiny");
+        assert!(chosen.override_rejected && chosen.notices.len() == 1);
+    }
+
+    #[tokio::test]
+    async fn a_streamed_job_ends_after_its_last_audio() {
+        let (app, _, token_id) = state_with_token("phone");
+        let (context, handle) = submitted(&app, token_id, true, vec![]);
+        handle.job.speak_for_test(&[&[1, 2], &[3]]);
+        let mut audio = encode_live(context, handle, Encoder::new(AudioFormat::Pcm, 22_050).unwrap());
+        let mut bytes = Vec::new();
+        while let Some(piece) = tokio::time::timeout(Duration::from_secs(5), audio.recv())
+            .await
+            .unwrap()
+        {
+            bytes.extend(piece.unwrap());
+        }
+        assert_eq!(bytes, [1, 0, 2, 0, 3, 0]);
+        assert!(app.active_jobs.lock().unwrap().is_empty());
     }
 }

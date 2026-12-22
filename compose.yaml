@@ -1,4 +1,4 @@
-# Example deployment of the VerbaRelay server.
+# Example deployment of the PhonaRelay server.
 #
 # 1. cp config/server.example.toml config/server.toml
 # 2. Edit config/server.toml: change the master password; either put fullchain.pem
@@ -7,17 +7,17 @@
 #    port of `bind` as they are. The container runs as uid 10001, which must be
 #    able to read the files.
 # 3. docker compose up -d
-# Admin commands: docker compose exec server verbarelay-server tokens create my-app
+# Admin commands: docker compose exec server phonarelay-server tokens create my-app
 services:
   server:
     build: .
-    image: verbarelay-server
+    image: phonarelay-server
     restart: unless-stopped
     ports:
-      - "8443:8443"
+      - "8444:8444"
     volumes:
-      - ./config:/etc/verbarelay:ro
-      - data:/var/lib/verbarelay
+      - ./config:/etc/phonarelay:ro
+      - data:/var/lib/phonarelay
 
 volumes:
   data:

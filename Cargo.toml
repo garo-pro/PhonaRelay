@@ -7,10 +7,10 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-repository = "https://github.com/garo-pro/VerbaRelay"
+repository = "https://github.com/garo-pro/PhonaRelay"
 
 [workspace.dependencies]
-verbarelay-protocol = { path = "crates/protocol" }
+phonarelay-protocol = { path = "crates/protocol" }
 
 anyhow = "1"
 base64 = "0.23"

@@ -9,8 +9,8 @@
 //!   (SLH-DSA, minisign 2) and, while old clients still need it, `<asset>.minisig`
 //!   (Ed25519). The update key compiled into a build decides which one it checks.
 //! * since the package manifests, every platform also has a signed
-//!   `verbarelay-manifest-<label>-<target>.json` with the SHA-256 of each file in
-//!   its archives, and a `verbarelay-app-…` archive without the native libraries,
+//!   `phonarelay-manifest-<label>-<target>.json` with the SHA-256 of each file in
+//!   its archives, and a `phonarelay-app-…` archive without the native libraries,
 //!   so the updater can skip libraries that did not change.
 
 use std::collections::BTreeMap;
@@ -41,24 +41,15 @@ impl BuildInfo {
         let non_empty = |s: &str| (!s.trim().is_empty()).then(|| s.trim().to_string());
         Self {
             version: semver::Version::parse(env!("CARGO_PKG_VERSION")).expect("valid package version"),
-            commit: env!("VERBARELAY_BUILD_COMMIT").to_string(),
-            channel: env!("VERBARELAY_BUILD_CHANNEL").to_string(),
-            repo: non_empty(env!("VERBARELAY_BUILD_REPO")),
-            public_key: non_empty(env!("VERBARELAY_BUILD_PUBKEY")),
+            commit: env!("PHONARELAY_BUILD_COMMIT").to_string(),
+            channel: env!("PHONARELAY_BUILD_CHANNEL").to_string(),
+            repo: non_empty(env!("PHONARELAY_BUILD_REPO")),
+            public_key: non_empty(env!("PHONARELAY_BUILD_PUBKEY")),
         }
     }
 
     pub fn is_dev(&self) -> bool {
         self.channel == "dev"
-    }
-
-    /// The release label of this build: "1.2.3" or "dev".
-    pub fn label(&self) -> String {
-        if self.is_dev() {
-            "dev".into()
-        } else {
-            self.version.to_string()
-        }
     }
 
     pub fn updates_configured(&self) -> bool {
@@ -89,19 +80,15 @@ pub fn target_label() -> &'static str {
 }
 
 pub fn client_asset_name(label: &str) -> String {
-    format!("verbarelay-client-{label}-{}.zip", target_label())
-}
-
-pub fn cuda_asset_name(label: &str) -> String {
-    format!("verbarelay-cuda-{label}-{}.zip", target_label())
+    format!("phonarelay-client-{label}-{}.zip", target_label())
 }
 
 /// The signed list of archives and file hashes for this platform.
 pub fn manifest_asset_name(label: &str) -> String {
-    format!("verbarelay-manifest-{label}-{}.json", target_label())
+    format!("phonarelay-manifest-{label}-{}.json", target_label())
 }
 
-/// Contents of `verbarelay-manifest-<label>-<target>.json`.
+/// Contents of `phonarelay-manifest-<label>-<target>.json`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PackageManifest {
     pub packages: BTreeMap<String, PackageEntry>,
@@ -197,24 +184,6 @@ pub async fn list_releases(client: &reqwest::Client, repo: &str) -> anyhow::Resu
         .json()
         .await?;
     Ok(releases)
-}
-
-/// Finds the release that matches this build (for downloading the CUDA package).
-pub async fn release_for_build(client: &reqwest::Client, info: &BuildInfo) -> anyhow::Result<Release> {
-    let repo = info
-        .repo
-        .as_deref()
-        .context("this build has no release repository configured")?;
-    let wanted = if info.is_dev() {
-        DEV_TAG.to_string()
-    } else {
-        format!("v{}", info.version)
-    };
-    list_releases(client, repo)
-        .await?
-        .into_iter()
-        .find(|r| r.tag_name == wanted)
-        .with_context(|| format!("release {wanted} not found in {repo}"))
 }
 
 pub async fn fetch_dev_manifest(client: &reqwest::Client, release: &Release) -> anyhow::Result<DevManifest> {
@@ -584,14 +553,14 @@ mod tests {
         let signing = slh_dsa::SigningKey::<slh_dsa::Sha2_128s>::slh_keygen_internal(&[1; 16], &[2; 16], &[3; 16]);
         let keynum = [9, 8, 7, 6, 5, 4, 3, 2];
         let key = UpdateKey::decode(&public_key_base64(&signing, keynum)).unwrap();
-        let data = b"VerbaRelay update archive";
-        let comment = "timestamp:1796500933\tfile:verbarelay.zip\thashed";
+        let data = b"PhonaRelay update archive";
+        let comment = "timestamp:1796500933\tfile:phonarelay.zip\thashed";
         let signature = sign_slhdsa(&signing, keynum, data, comment);
 
         check(&key, &signature, data).unwrap();
         check(&key, &signature.replace('\n', "\r\n"), data).unwrap();
-        assert!(check(&key, &signature, b"VerbaRelay update archivf").is_err());
-        let changed_comment = signature.replace("verbarelay.zip", "verbarelay.zap");
+        assert!(check(&key, &signature, b"PhonaRelay update archivf").is_err());
+        let changed_comment = signature.replace("phonarelay.zip", "phonarelay.zap");
         assert!(check(&key, &changed_comment, data).is_err());
         let other_keynum = sign_slhdsa(&signing, [0; 8], data, comment);
         assert!(check(&key, &other_keynum, data).is_err());

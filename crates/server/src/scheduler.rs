@@ -2,11 +2,11 @@
 //!
 //! The scheduler keeps every connected peer with its score and state. Incoming
 //! jobs are split into work items (one per part) and queued. The dispatcher hands
-//! each item to the free peer with the highest transcription score:
+//! each item to the free peer with the highest speech score:
 //!
 //! 1. it sends an offer and waits for the peer to accept ("are you there?"),
-//! 2. encrypts the audio for exactly this peer and streams it,
-//! 3. forwards live segments and collects the final result,
+//! 2. encrypts the text for exactly this peer and sends it,
+//! 3. collects the audio and puts the parts together in order,
 //! 4. retries on another peer if the peer declines, times out or disconnects.
 //!
 //! A peer works on at most one item at a time.
@@ -16,20 +16,22 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use phonarelay_protocol::crypto::{self, SessionKeys};
+use phonarelay_protocol::frames::{AudioChunk, bytes_to_pcm};
+use phonarelay_protocol::messages::{
+    BenchmarkRequest, BenchmarkResult, DECLINE_BUSY, DECLINE_VOICE_MISSING, DeviceInfo, ServerMessage, decode_sealed,
+    encode_sealed,
+};
+use phonarelay_protocol::speech::{SpeechOptions, SpeechResult, SpeechTask, duration_ms};
+use phonarelay_protocol::voices::VoiceSpec;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
-use verbarelay_protocol::crypto::{self, SessionKeys};
-use verbarelay_protocol::frames::{AUDIO_CHUNK_SIZE, AudioChunk, pcm_to_bytes};
-use verbarelay_protocol::messages::{
-    BenchmarkRequest, BenchmarkResult, DECLINE_BUSY, DECLINE_MODEL_MISSING, DeviceInfo, ModelPolicy, ServerMessage,
-};
-use verbarelay_protocol::models::ModelSpec;
-use verbarelay_protocol::transcript::{Segment, TranscriptResult};
 
 use crate::config::ServerConfig;
 use crate::db::{Db, PartRecord};
+use crate::library::Library;
 
 /// How long a peer that declined with "busy" is skipped.
 const BUSY_COOLDOWN: Duration = Duration::from_secs(2);
@@ -38,7 +40,6 @@ const BUSY_COOLDOWN: Duration = Duration::from_secs(2);
 #[derive(Debug)]
 pub enum Outbound {
     Json(ServerMessage),
-    Binary(Vec<u8>),
     Close,
 }
 
@@ -52,8 +53,8 @@ pub struct OfferAnswer {
 /// What a peer reports while working on an item.
 #[derive(Debug)]
 pub enum PartEvent {
-    Segment(Segment),
-    Finished(TranscriptResult),
+    Audio(Vec<i16>),
+    Finished(SpeechResult),
     Failed { error: String, retryable: bool },
 }
 
@@ -82,8 +83,10 @@ pub enum ResultError {
     UnknownJob,
     #[error("invalid encoding")]
     Encoding,
-    #[error("sequence number replayed")]
-    Replay,
+    #[error("malformed audio frame")]
+    Frame,
+    #[error("unexpected sequence number")]
+    Sequence,
     #[error(transparent)]
     Crypto(#[from] crypto::CryptoError),
     #[error("invalid payload: {0}")]
@@ -144,32 +147,50 @@ impl PeerConn {
             .ok_or(ResultError::UnknownJob)
     }
 
-    fn open(&self, job_id: Uuid, seq: u32, last: bool, sealed: &str) -> Result<(Arc<ActiveJob>, Vec<u8>), ResultError> {
+    fn open(
+        &self,
+        job_id: Uuid,
+        seq: u32,
+        last: bool,
+        sealed: &[u8],
+    ) -> Result<(Arc<ActiveJob>, Vec<u8>), ResultError> {
         let job = self.active_job(job_id)?;
-        {
+        let plain = {
             let mut last_seq = job.last_seq.lock().unwrap();
-            if last_seq.is_some_and(|l| seq <= l) {
-                return Err(ResultError::Replay);
+            // Without a gap, so no piece of the audio can go missing unnoticed.
+            if seq != last_seq.map_or(0, |l| l + 1) {
+                return Err(ResultError::Sequence);
             }
+            let plain = job.keys.open_audio(seq, last, sealed)?;
             *last_seq = Some(seq);
-        }
-        let bytes = verbarelay_protocol::messages::decode_sealed(sealed).ok_or(ResultError::Encoding)?;
-        let plain = job.keys.open_result(seq, last, &bytes)?;
+            plain
+        };
         Ok((job, plain))
     }
 
-    /// Called by the WebSocket handler for a live segment.
-    pub fn handle_segment(&self, job_id: Uuid, seq: u32, sealed: &str) -> Result<(), ResultError> {
-        let (job, plain) = self.open(job_id, seq, false, sealed)?;
-        let segment: Segment = serde_json::from_slice(&plain)?;
-        let _ = job.events.send(PartEvent::Segment(segment));
+    /// Called by the WebSocket handler for a binary frame: a piece of speech.
+    pub fn handle_audio(&self, frame: &[u8]) -> Result<(), ResultError> {
+        let chunk = AudioChunk::decode(frame)
+            .filter(|c| !c.last)
+            .ok_or(ResultError::Frame)?;
+        let (job, plain) = match self.open(chunk.job_id, chunk.seq, false, &chunk.ciphertext) {
+            Ok(opened) => opened,
+            // Audio that was on its way when the job was cancelled.
+            Err(ResultError::UnknownJob) => return Ok(()),
+            Err(e) => {
+                self.handle_failed(chunk.job_id, format!("invalid audio: {e}"), true);
+                return Err(e);
+            }
+        };
+        let _ = job.events.send(PartEvent::Audio(bytes_to_pcm(&plain)));
         Ok(())
     }
 
-    /// Called by the WebSocket handler for the final result.
+    /// Called by the WebSocket handler for the final report.
     pub fn handle_finished(&self, job_id: Uuid, seq: u32, sealed: &str) -> Result<(), ResultError> {
-        let (job, plain) = self.open(job_id, seq, true, sealed)?;
-        let result: TranscriptResult = serde_json::from_slice(&plain)?;
+        let bytes = decode_sealed(sealed).ok_or(ResultError::Encoding)?;
+        let (job, plain) = self.open(job_id, seq, true, &bytes)?;
+        let result: SpeechResult = serde_json::from_slice(&plain)?;
         let _ = job.events.send(PartEvent::Finished(result));
         Ok(())
     }
@@ -182,31 +203,51 @@ impl PeerConn {
     }
 }
 
-/// Live events of a job, consumed by the API handler (for streaming).
-#[derive(Debug, Clone)]
+/// Live events of a job, consumed by the API handler.
+#[derive(Debug, Clone, PartialEq)]
 pub enum JobEvent {
-    Assigned { part: usize, peer: String },
-    Segment { part: usize, segment: Segment },
+    Assigned {
+        part: usize,
+        peer: String,
+    },
+    PartDone {
+        part: usize,
+        audio_ms: u64,
+    },
+    /// The next piece of the audio, in order. Only for jobs with `stream`.
+    Audio(Vec<i16>),
 }
 
-/// Where one part of a job lies in the recording.
-#[derive(Debug, Clone, Copy)]
-pub struct PartRange {
-    pub start_sample: usize,
-    pub end_sample: usize,
+/// The finished audio of a job.
+#[derive(Debug, Default)]
+pub struct Speech {
+    /// Empty for jobs with `stream`: their audio was sent as events.
+    pub pcm: Vec<i16>,
+    pub samples: u64,
 }
 
-impl PartRange {
-    pub fn offset_ms(&self) -> u64 {
-        self.start_sample as u64 * 1000 / u64::from(verbarelay_protocol::SAMPLE_RATE)
-    }
-
-    pub fn audio_ms(&self) -> u64 {
-        (self.end_sample - self.start_sample) as u64 * 1000 / u64::from(verbarelay_protocol::SAMPLE_RATE)
-    }
+/// Puts the audio of all parts together in the order of the text, whatever order
+/// the peers finish in.
+#[derive(Default)]
+struct Assembly {
+    parts: Vec<PartAudio>,
+    /// The first part that is not complete yet.
+    front: usize,
+    /// Samples of the front part that were already passed on.
+    passed_on: usize,
+    samples: u64,
 }
 
-type Outcome = Result<Vec<TranscriptResult>, String>;
+#[derive(Default, Clone)]
+struct PartAudio {
+    /// Audio that was not passed on yet.
+    pending: Vec<i16>,
+    /// Audio to drop because an earlier attempt already delivered it.
+    skip: usize,
+    done: bool,
+}
+
+type Outcome = Result<Speech, String>;
 
 /// Restricts which peers may take a job (chosen by the API caller).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -257,19 +298,30 @@ impl PeerFilter {
     }
 }
 
-/// A transcription request.
+/// What to say and how.
+#[derive(Debug, Clone)]
+pub struct JobSpec {
+    pub voice: VoiceSpec,
+    pub options: SpeechOptions,
+    /// The text, cut into the parts that may be spoken by different peers.
+    pub parts: Vec<String>,
+    /// Pass the audio on while it is produced instead of collecting it.
+    pub stream: bool,
+    pub peers: PeerFilter,
+}
+
+/// A request to say a text.
 pub struct Job {
     pub id: Uuid,
-    pub model: Option<ModelSpec>,
-    pub language: Option<String>,
-    pub translate: bool,
-    pub audio_ms: u64,
-    pub parts: Vec<PartRange>,
+    pub voice: VoiceSpec,
+    pub options: SpeechOptions,
+    pub parts: Vec<String>,
+    pub text_chars: u64,
     pub created: Instant,
     pub cancel: CancellationToken,
     pub peers: PeerFilter,
-    pcm: Arc<Vec<i16>>,
-    results: Mutex<Vec<Option<TranscriptResult>>>,
+    stream: bool,
+    assembly: Mutex<Assembly>,
     events: mpsc::UnboundedSender<JobEvent>,
     outcome: Mutex<Option<oneshot::Sender<Outcome>>>,
     first_assigned: Mutex<Option<Instant>>,
@@ -283,39 +335,23 @@ pub struct JobHandle {
 }
 
 impl Job {
-    pub fn create(
-        model: Option<ModelSpec>,
-        language: Option<String>,
-        translate: bool,
-        pcm: Vec<i16>,
-        split_points: &[usize],
-        peers: PeerFilter,
-    ) -> JobHandle {
-        let mut bounds = vec![0];
-        bounds.extend_from_slice(split_points);
-        bounds.push(pcm.len());
-        let parts: Vec<PartRange> = bounds
-            .windows(2)
-            .map(|w| PartRange {
-                start_sample: w[0],
-                end_sample: w[1],
-            })
-            .collect();
-        let audio_ms = pcm.len() as u64 * 1000 / u64::from(verbarelay_protocol::SAMPLE_RATE);
+    pub fn create(spec: JobSpec) -> JobHandle {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let (outcome_tx, outcome_rx) = oneshot::channel();
         let job = Arc::new(Self {
             id: Uuid::new_v4(),
-            model,
-            language,
-            translate,
-            audio_ms,
-            results: Mutex::new(vec![None; parts.len()]),
-            parts,
+            voice: spec.voice,
+            options: spec.options,
+            text_chars: spec.parts.iter().map(|p| p.chars().count() as u64).sum(),
+            assembly: Mutex::new(Assembly {
+                parts: vec![PartAudio::default(); spec.parts.len()],
+                ..Assembly::default()
+            }),
+            parts: spec.parts,
             created: Instant::now(),
             cancel: CancellationToken::new(),
-            peers,
-            pcm: Arc::new(pcm),
+            peers: spec.peers,
+            stream: spec.stream,
             events: events_tx,
             outcome: Mutex::new(Some(outcome_tx)),
             first_assigned: Mutex::new(None),
@@ -347,32 +383,99 @@ impl Job {
         });
     }
 
-    /// Moves a part's segment onto the timeline of the whole recording.
-    fn place(&self, part: usize, segment: &mut Segment) {
-        let range = self.parts[part];
-        let length = range.audio_ms();
-        // Whisper's last timestamp may overshoot the audio slightly.
-        segment.start_ms = segment.start_ms.min(length) + range.offset_ms();
-        segment.end_ms = segment.end_ms.min(length) + range.offset_ms();
+    /// Starts an attempt at a part. Audio of an earlier, failed attempt is dropped. What a
+    /// streaming caller already heard of it cannot be taken back; the new attempt
+    /// continues at the same position.
+    fn begin_part(&self, part: usize) {
+        let mut assembly = self.assembly.lock().unwrap();
+        let skip = if self.stream && assembly.front == part {
+            assembly.passed_on
+        } else {
+            0
+        };
+        assembly.parts[part] = PartAudio {
+            skip,
+            ..PartAudio::default()
+        };
     }
 
-    fn emit_segment(&self, part: usize, mut segment: Segment) {
-        self.place(part, &mut segment);
-        let _ = self.events.send(JobEvent::Segment { part, segment });
-    }
-
-    fn complete_part(&self, part: usize, mut result: TranscriptResult) {
-        for s in &mut result.segments {
-            self.place(part, s);
+    fn add_audio(&self, part: usize, mut pcm: Vec<i16>) {
+        let mut assembly = self.assembly.lock().unwrap();
+        let audio = &mut assembly.parts[part];
+        let skipped = audio.skip.min(pcm.len());
+        audio.skip -= skipped;
+        pcm.drain(..skipped);
+        if audio.pending.is_empty() {
+            audio.pending = pcm;
+        } else {
+            audio.pending.append(&mut pcm);
         }
-        let mut results = self.results.lock().unwrap();
-        results[part] = Some(result);
-        if results.iter().all(Option::is_some) {
-            let all = results.iter_mut().map(|r| r.take().expect("checked above")).collect();
-            if let Some(tx) = self.outcome.lock().unwrap().take() {
-                let _ = tx.send(Ok(all));
+        self.pass_on(&mut assembly);
+    }
+
+    fn complete_part(&self, part: usize, audio_ms: u64) {
+        let mut assembly = self.assembly.lock().unwrap();
+        assembly.parts[part].done = true;
+        let _ = self.events.send(JobEvent::PartDone { part, audio_ms });
+        self.pass_on(&mut assembly);
+        if assembly.front < assembly.parts.len() {
+            return;
+        }
+        let speech = Speech {
+            samples: assembly.samples,
+            pcm: if self.stream {
+                Vec::new()
+            } else {
+                std::mem::take(&mut assembly.parts[0].pending)
+            },
+        };
+        if let Some(tx) = self.outcome.lock().unwrap().take() {
+            let _ = tx.send(Ok(speech));
+        }
+    }
+
+    /// Moves on everything that is complete up to the first gap: to the caller when
+    /// streaming, else behind the audio collected in part 0.
+    fn pass_on(&self, assembly: &mut Assembly) {
+        while assembly.front < assembly.parts.len() {
+            let front = assembly.front;
+            let done = assembly.parts[front].done;
+            if !self.stream && !done {
+                return;
             }
+            let mut audio = std::mem::take(&mut assembly.parts[front].pending);
+            assembly.passed_on += audio.len();
+            if done && front + 1 < assembly.parts.len() {
+                // The pause a single peer would have made between these sentences.
+                let pause = u64::from(self.voice.sample_rate) * u64::from(self.options.sentence_silence_ms) / 1000;
+                audio.resize(audio.len() + pause as usize, 0);
+            }
+            assembly.samples += audio.len() as u64;
+            if !self.stream {
+                if front == 0 {
+                    assembly.parts[0].pending = audio;
+                } else {
+                    assembly.parts[0].pending.append(&mut audio);
+                }
+            } else if !audio.is_empty() {
+                let _ = self.events.send(JobEvent::Audio(audio));
+            }
+            if !done {
+                return;
+            }
+            assembly.front += 1;
+            assembly.passed_on = 0;
         }
+    }
+
+    /// Finishes a job of one part as if a peer had sent these pieces.
+    #[cfg(test)]
+    pub fn speak_for_test(&self, pieces: &[&[i16]]) {
+        self.begin_part(0);
+        for piece in pieces {
+            self.add_audio(0, piece.to_vec());
+        }
+        self.complete_part(0, 1);
     }
 
     /// Fails the whole job and stops its other parts.
@@ -400,11 +503,11 @@ struct PeerSlot {
     conn: Arc<PeerConn>,
     device: DeviceInfo,
     score: Option<f64>,
-    score_model: Option<String>,
-    models: HashSet<String>,
-    downloading: HashSet<String>,
+    score_voice: Option<String>,
+    /// Model hashes of the voices the peer has.
+    voices: HashSet<String>,
     busy: bool,
-    /// The peer said it is busy (benchmark, model loading); ask again after this.
+    /// The peer said it is busy (benchmark); ask again after this.
     busy_until: Option<Instant>,
     assigned: Option<Uuid>,
 }
@@ -421,11 +524,8 @@ impl PeerSlot {
             && !self.conn.closed.is_cancelled()
     }
 
-    fn has_model(&self, model: Option<&ModelSpec>) -> bool {
-        match model {
-            Some(m) => self.models.contains(&m.name),
-            None => !self.models.is_empty(),
-        }
+    fn has_voice(&self, voice: &VoiceSpec) -> bool {
+        self.voices.contains(&voice.model_sha256)
     }
 }
 
@@ -444,42 +544,28 @@ pub struct PeerStatus {
     pub backend: String,
     pub score: Option<f64>,
     pub working: bool,
-    pub models: Vec<String>,
+    /// Voices the peer has downloaded.
+    pub voices: Vec<String>,
 }
 
 /// The peer index and dispatcher.
 pub struct Scheduler {
     config: Arc<ServerConfig>,
     db: Arc<Db>,
+    library: Arc<Library>,
     state: Mutex<State>,
     wake: Notify,
 }
 
 impl Scheduler {
-    pub fn new(config: Arc<ServerConfig>, db: Arc<Db>) -> Arc<Self> {
+    pub fn new(config: Arc<ServerConfig>, db: Arc<Db>, library: Arc<Library>) -> Arc<Self> {
         Arc::new(Self {
             config,
             db,
+            library,
             state: Mutex::new(State::default()),
             wake: Notify::new(),
         })
-    }
-
-    /// The model policy sent to peers.
-    pub fn policy(&self) -> ModelPolicy {
-        ModelPolicy {
-            enforced: self
-                .config
-                .models
-                .enforce
-                .then(|| self.config.model(&self.config.models.default))
-                .flatten(),
-            allowed: self.config.allowed_models(),
-        }
-    }
-
-    fn enforced_model_name(&self) -> Option<String> {
-        self.config.models.enforce.then(|| self.config.models.default.clone())
     }
 
     /// Registers a peer after its hello. Replaces an older connection of the same peer.
@@ -488,25 +574,25 @@ impl Scheduler {
         &self,
         conn: Arc<PeerConn>,
         device: DeviceInfo,
-        models: Vec<String>,
+        voices: Vec<String>,
         busy: bool,
         stored_score: Option<f64>,
-        stored_score_model: Option<String>,
+        stored_score_voice: Option<String>,
     ) -> Option<BenchmarkRequest> {
-        let enforced = self.enforced_model_name();
-        let score_valid = match (&enforced, &stored_score_model) {
-            (Some(e), Some(m)) => e == m,
-            (None, Some(_)) => true,
-            _ => false,
-        } && stored_score.is_some();
+        // Scores are only comparable when they were measured with the same voice.
+        let benchmark = self.library.benchmark_voice();
+        let score_valid = stored_score.is_some()
+            && stored_score_voice.is_some()
+            && benchmark
+                .as_ref()
+                .is_none_or(|b| stored_score_voice.as_ref() == Some(&b.name));
 
         let slot = PeerSlot {
             conn: conn.clone(),
             device,
             score: score_valid.then_some(stored_score).flatten(),
-            score_model: score_valid.then_some(stored_score_model).flatten(),
-            models: models.into_iter().collect(),
-            downloading: HashSet::new(),
+            score_voice: score_valid.then_some(stored_score_voice).flatten(),
+            voices: voices.into_iter().collect(),
             busy,
             busy_until: None,
             assigned: None,
@@ -519,13 +605,37 @@ impl Scheduler {
         }
         self.wake.notify_one();
 
-        if score_valid {
-            None
-        } else {
-            Some(BenchmarkRequest {
-                model: enforced.and_then(|n| self.config.model(&n)),
-            })
+        benchmark
+            .filter(|_| !score_valid)
+            .map(|voice| BenchmarkRequest { voice })
+    }
+
+    /// The library changed: tells every peer which voices to have. If the benchmark voice
+    /// is a different one now, all peers are measured again.
+    pub fn voices_changed(&self) {
+        let voices = self.library.specs();
+        let benchmark = self.library.benchmark_voice();
+        let mut state = self.state.lock().unwrap();
+        for slot in state.peers.values_mut() {
+            let mut messages = vec![ServerMessage::Voices { voices: voices.clone() }];
+            if let Some(voice) = &benchmark
+                && slot.score_voice.as_ref() != Some(&voice.name)
+            {
+                slot.score = None;
+                slot.score_voice = None;
+                messages.push(ServerMessage::RunBenchmark {
+                    request: BenchmarkRequest { voice: voice.clone() },
+                });
+            }
+            let conn = slot.conn.clone();
+            tokio::spawn(async move {
+                for message in messages {
+                    let _ = conn.tx.send(Outbound::Json(message)).await;
+                }
+            });
         }
+        drop(state);
+        self.wake.notify_one();
     }
 
     /// Removes a peer when its connection ends (only if it is still the same connection).
@@ -538,28 +648,20 @@ impl Scheduler {
         self.wake.notify_one();
     }
 
-    /// The peer reported a new set of models on disk.
+    /// The peer reported a new set of voices on disk.
     /// The benchmark request from the welcome stays pending on the peer until
-    /// the model is there, so no new request is needed here.
-    pub fn update_models(&self, peer_id: Uuid, models: Vec<String>) {
-        {
-            let mut state = self.state.lock().unwrap();
-            let Some(slot) = state.peers.get_mut(&peer_id) else {
-                return;
-            };
-            slot.models = models.into_iter().collect();
-            let models = slot.models.clone();
-            slot.downloading.retain(|m| !models.contains(m));
+    /// the voice is there, so no new request is needed here.
+    pub fn update_voices(&self, peer_id: Uuid, voices: Vec<String>) {
+        if let Some(slot) = self.state.lock().unwrap().peers.get_mut(&peer_id) {
+            slot.voices = voices.into_iter().collect();
         }
         self.wake.notify_one();
     }
 
     /// The peer finished a benchmark: its speed becomes the score.
     pub fn update_benchmark(&self, peer_id: Uuid, result: BenchmarkResult) {
-        if let Some(enforced) = self.enforced_model_name()
-            && result.model != enforced
-        {
-            debug!(peer = %peer_id, model = %result.model, "ignoring benchmark for a model other than the enforced one");
+        if self.library.benchmark_voice().is_none_or(|b| b.name != result.voice) {
+            debug!(peer = %peer_id, voice = %result.voice, "ignoring a benchmark with another voice");
             return;
         }
         let score = result.speed();
@@ -569,23 +671,23 @@ impl Scheduler {
                 return;
             };
             slot.score = Some(score);
-            slot.score_model = Some(result.model.clone());
+            slot.score_voice = Some(result.voice.clone());
         }
-        info!(peer = %peer_id, model = %result.model, backend = %result.backend, score = format!("{score:.1}"), "benchmark received");
-        if let Err(e) = self.db.update_peer_score(peer_id, score, &result.model) {
+        info!(peer = %peer_id, voice = %result.voice, backend = %result.backend, score = format!("{score:.1}"), "benchmark received");
+        if let Err(e) = self.db.update_peer_score(peer_id, score, &result.voice) {
             warn!("storing score failed: {e:#}");
         }
         self.wake.notify_one();
     }
 
-    /// Number of free peers that could take a job with this model right now.
-    pub fn idle_peers_for(&self, model: Option<&ModelSpec>, filter: &PeerFilter) -> usize {
+    /// Number of free peers that could take a job with this voice right now.
+    pub fn idle_peers_for(&self, voice: &VoiceSpec, filter: &PeerFilter) -> usize {
         self.state
             .lock()
             .unwrap()
             .peers
             .values()
-            .filter(|s| s.is_free() && s.has_model(model) && filter.may_use(s.conn.id, &s.conn.name))
+            .filter(|s| s.is_free() && s.has_voice(voice) && filter.may_use(s.conn.id, &s.conn.name))
             .count()
     }
 
@@ -596,6 +698,7 @@ impl Scheduler {
 
     /// Status of all connected peers.
     pub fn peer_statuses(&self) -> Vec<PeerStatus> {
+        let known = self.library.specs();
         let state = self.state.lock().unwrap();
         let mut list: Vec<PeerStatus> = state
             .peers
@@ -607,7 +710,11 @@ impl Scheduler {
                 backend: s.device.backend.to_string(),
                 score: s.score,
                 working: s.assigned.is_some(),
-                models: s.models.iter().cloned().collect(),
+                voices: known
+                    .iter()
+                    .filter(|v| s.has_voice(v))
+                    .map(|v| v.name.clone())
+                    .collect(),
             })
             .collect();
         list.sort_by(|a, b| b.score.unwrap_or(0.0).total_cmp(&a.score.unwrap_or(0.0)));
@@ -717,9 +824,8 @@ impl Scheduler {
         let filter = &item.job.peers;
         let tried = item.tried.lock().unwrap();
         // With `prefer`, listed peers go first; everybody else as soon as none of them
-        // can take the job right now (offline, busy, without the model or tried).
+        // can take the job right now (offline, busy, without the voice or tried).
         if filter.prefer && !filter.only.is_empty() {
-            let model = item.job.model.as_ref();
             let preferred = state
                 .peers
                 .values()
@@ -727,7 +833,7 @@ impl Scheduler {
                     filter.listed(s.conn.id, &s.conn.name)
                         && !filter.excluded(s.conn.id, &s.conn.name)
                         && s.is_free()
-                        && s.has_model(model)
+                        && s.has_voice(&item.job.voice)
                         && !tried.contains(&s.conn.id)
                 })
                 .max_by(|a, b| a.rank().total_cmp(&b.rank()));
@@ -745,29 +851,11 @@ impl Scheduler {
         tried: &HashSet<Uuid>,
         allowed: impl Fn(&PeerSlot) -> bool,
     ) -> Option<Uuid> {
-        let model = item.job.model.as_ref();
-        let best = state
-            .peers
-            .values()
-            .filter(|s| allowed(s) && s.is_free() && s.has_model(model) && !tried.contains(&s.conn.id))
-            .max_by(|a, b| a.rank().total_cmp(&b.rank()));
-        if let Some(best) = best {
-            return Some(best.conn.id);
-        }
-        // Nobody has the model. If no connected peer has it at all, ask the best free
-        // peer anyway: it declines with "model_missing" and starts the download.
-        let model = model?;
-        if state
-            .peers
-            .values()
-            .any(|s| allowed(s) && (s.models.contains(&model.name) || s.downloading.contains(&model.name)))
-        {
-            return None;
-        }
+        // A peer without the voice is already downloading it: every peer fetches all voices.
         state
             .peers
             .values()
-            .filter(|s| allowed(s) && s.is_free() && !tried.contains(&s.conn.id))
+            .filter(|s| allowed(s) && s.is_free() && s.has_voice(&item.job.voice) && !tried.contains(&s.conn.id))
             .max_by(|a, b| a.rank().total_cmp(&b.rank()))
             .map(|s| s.conn.id)
     }
@@ -794,57 +882,50 @@ impl Scheduler {
         }
     }
 
-    fn mark_downloading(&self, peer_id: Uuid, model: &str) {
+    /// The peer turned out not to have a voice (any more); it reports again once it does.
+    fn mark_missing(&self, peer_id: Uuid, voice: &VoiceSpec) {
         if let Some(slot) = self.state.lock().unwrap().peers.get_mut(&peer_id) {
-            slot.downloading.insert(model.to_string());
+            slot.voices.remove(&voice.model_sha256);
         }
     }
 
-    fn update_score_from_job(&self, peer_id: Uuid, model: Option<&str>, audio_ms: u64, processing_ms: u64) {
+    fn update_score_from_job(&self, peer_id: Uuid, voice: &str, audio_ms: u64, processing_ms: u64) {
         if audio_ms < 5_000 || processing_ms == 0 {
             return; // Too short to say anything about speed.
         }
         let observed = audio_ms as f64 / processing_ms as f64;
-        let enforced = self.enforced_model_name();
-        let updated = {
+        let score = {
             let mut state = self.state.lock().unwrap();
             let Some(slot) = state.peers.get_mut(&peer_id) else {
                 return;
             };
-            // Only learn from jobs that used the model the score refers to.
-            let same_model = match (&enforced, model) {
-                (Some(e), Some(m)) => e == m,
-                (None, _) => true,
-                _ => false,
-            };
-            if !same_model {
+            // Only learn from jobs that used the voice the score refers to.
+            if slot.score_voice.as_deref() != Some(voice) {
                 return;
             }
             let score = slot.score.map_or(observed, |old| 0.8 * old + 0.2 * observed);
             slot.score = Some(score);
-            slot.score_model.clone().map(|m| (score, m))
+            score
         };
-        if let Some((score, model)) = updated
-            && let Err(e) = self.db.update_peer_score(peer_id, score, &model)
-        {
+        if let Err(e) = self.db.update_peer_score(peer_id, score, voice) {
             warn!("storing score failed: {e:#}");
         }
     }
 
     async fn run_item(self: Arc<Self>, item: Arc<WorkItem>, conn: Arc<PeerConn>) {
         let job = item.job.clone();
-        let range = job.parts[item.part];
+        let text_chars = job.parts[item.part].chars().count() as u64;
         let wire_id = Uuid::new_v4();
         let mut record = PartRecord {
             id: wire_id,
             job_id: job.id,
             peer_id: Some(conn.id),
             status: "failed",
-            audio_ms: range.audio_ms(),
+            text_chars,
+            audio_ms: 0,
             offer_ms: None,
-            transfer_ms: None,
             processing_ms: None,
-            first_segment_ms: None,
+            first_audio_ms: None,
             error: None,
         };
 
@@ -852,10 +933,8 @@ impl Scheduler {
         let offer_started = Instant::now();
         let offer = ServerMessage::Offer {
             job_id: wire_id,
-            model: job.model.clone(),
-            language: job.language.clone(),
-            translate: job.translate,
-            audio_ms: range.audio_ms(),
+            voice: job.voice.clone(),
+            text_chars,
         };
         let timeout = Duration::from_secs(self.config.scheduling.offer_timeout_secs);
         let answer = conn.offer(offer, wire_id, timeout).await;
@@ -866,10 +945,8 @@ impl Scheduler {
             Some(OfferAnswer { reason, .. }) => {
                 let reason = reason.unwrap_or_default();
                 debug!(peer = %conn.name, %reason, "offer declined");
-                if reason == DECLINE_MODEL_MISSING {
-                    if let Some(model) = &job.model {
-                        self.mark_downloading(conn.id, &model.name);
-                    }
+                if reason == DECLINE_VOICE_MISSING {
+                    self.mark_missing(conn.id, &job.voice);
                 } else if reason == DECLINE_BUSY {
                     // Busy is temporary (benchmark, another server's view): ask again soon.
                     self.mark_busy(conn.id);
@@ -908,25 +985,21 @@ impl Scheduler {
             return;
         }
         job.mark_assigned(item.part, &conn.name);
-        info!(job = %job.id, part = item.part, peer = %conn.name, audio_ms = range.audio_ms(), "job part assigned");
+        info!(job = %job.id, part = item.part, peer = %conn.name, text_chars, "job part assigned");
 
-        // 2. Encrypt the audio for this peer and stream it.
-        let outcome = self.transfer_and_wait(&item, &conn, wire_id, range, &mut record).await;
+        let outcome = self.speak(&item, &conn, wire_id).await;
 
         conn.unregister(wire_id);
         match outcome {
             Ok(result) => {
                 record.status = "done";
                 record.processing_ms = Some(result.processing_ms);
-                record.first_segment_ms = result.first_segment_ms;
+                record.first_audio_ms = result.first_audio_ms;
+                let audio_ms = duration_ms(result.sample_count, result.sample_rate);
+                record.audio_ms = audio_ms;
                 self.finish_record(&record);
-                self.update_score_from_job(
-                    conn.id,
-                    job.model.as_ref().map(|m| m.name.as_str()),
-                    range.audio_ms(),
-                    result.processing_ms,
-                );
-                job.complete_part(item.part, result);
+                self.update_score_from_job(conn.id, &job.voice.name, audio_ms, result.processing_ms);
+                job.complete_part(item.part, audio_ms);
                 self.release(conn.id, &item);
             }
             Err(ItemFailure::Cancelled) => {
@@ -949,98 +1022,94 @@ impl Scheduler {
                 if retry {
                     self.requeue(item);
                 } else {
-                    job.fail(format!("transcription failed: {error}"));
+                    job.fail(format!("speaking failed: {error}"));
                 }
             }
         }
     }
 
-    async fn transfer_and_wait(
-        &self,
-        item: &WorkItem,
-        conn: &Arc<PeerConn>,
-        wire_id: Uuid,
-        range: PartRange,
-        record: &mut PartRecord,
-    ) -> Result<TranscriptResult, ItemFailure> {
+    /// Sends the text of a part to a peer and collects the audio.
+    async fn speak(&self, item: &WorkItem, conn: &Arc<PeerConn>, wire_id: Uuid) -> Result<SpeechResult, ItemFailure> {
         let job = &item.job;
-        let (ephemeral, keys) = crypto::create_session(conn.public_key, wire_id).map_err(|e| ItemFailure::Failed {
-            error: e.to_string(),
-            retryable: true,
-        })?;
-        let keys = Arc::new(keys);
+        let failed = |error: String| ItemFailure::Failed { error, retryable: true };
+        let disconnected = || failed("peer disconnected".into());
+
+        // 2. Encrypt the text for this peer.
+        let (ephemeral, keys) = crypto::create_session(conn.public_key, wire_id).map_err(|e| failed(e.to_string()))?;
+        let task = SpeechTask {
+            text: job.parts[item.part].clone(),
+            options: job.options.clone(),
+        };
+        let json = zeroize::Zeroizing::new(serde_json::to_vec(&task).map_err(|e| failed(e.to_string()))?);
+        let sealed = keys.seal_text(0, true, &json).map_err(|e| failed(e.to_string()))?;
+        let message = ServerMessage::Text {
+            job_id: wire_id,
+            ephemeral_public_key: crypto::encode_key(&ephemeral),
+            sealed: encode_sealed(&sealed),
+        };
         let (events_tx, mut events_rx) = mpsc::unbounded_channel();
         conn.register(
             wire_id,
             Arc::new(ActiveJob {
-                keys: keys.clone(),
+                keys: Arc::new(keys),
                 last_seq: Mutex::new(None),
                 events: events_tx,
             }),
         );
+        job.begin_part(item.part);
+        conn.tx
+            .send(Outbound::Json(message))
+            .await
+            .map_err(|_| disconnected())?;
 
-        let transfer_started = Instant::now();
-        let bytes = zeroize::Zeroizing::new(pcm_to_bytes(&job.pcm[range.start_sample..range.end_sample]));
-        let chunks: Vec<&[u8]> = bytes.chunks(AUDIO_CHUNK_SIZE).collect();
-        let chunk_count = chunks.len() as u32;
-        let header = ServerMessage::Audio {
-            job_id: wire_id,
-            ephemeral_public_key: crypto::encode_key(&ephemeral),
-            chunk_count,
-            sample_count: (range.end_sample - range.start_sample) as u64,
+        // 3. Collect the audio. A peer that gets stuck stops sending long before any
+        //    limit for the whole part could tell.
+        let stall = Duration::from_secs(self.config.scheduling.stall_timeout_secs);
+        let rate = u64::from(job.voice.sample_rate);
+        let pace = f64::from(job.options.length_scale.unwrap_or(1.0).max(1.0));
+        let chars = job.parts[item.part].chars().count() as f64;
+        // Nobody speaks slower than a character per second; more audio than that is a fault.
+        let max_samples = ((600.0 + chars * pace) * rate as f64) as u64
+            + chars as u64 * u64::from(job.options.sentence_silence_ms) * rate / 1000;
+        let mut received = 0u64;
+        let mut deadline = tokio::time::Instant::now() + stall;
+        let cancel = || {
+            let _ = conn
+                .tx
+                .try_send(Outbound::Json(ServerMessage::Cancel { job_id: wire_id }));
         };
-        let disconnected = || ItemFailure::Failed {
-            error: "peer disconnected".into(),
-            retryable: true,
-        };
-        conn.tx.send(Outbound::Json(header)).await.map_err(|_| disconnected())?;
-        for (seq, chunk) in chunks.iter().enumerate() {
-            let last = seq + 1 == chunks.len();
-            let ciphertext = keys
-                .seal_audio(seq as u32, last, chunk)
-                .map_err(|e| ItemFailure::Failed {
-                    error: e.to_string(),
-                    retryable: true,
-                })?;
-            let frame = AudioChunk {
-                job_id: wire_id,
-                seq: seq as u32,
-                last,
-                ciphertext,
-            }
-            .encode();
-            tokio::select! {
-                sent = conn.tx.send(Outbound::Binary(frame)) => sent.map_err(|_| disconnected())?,
-                () = job.cancel.cancelled() => return Err(ItemFailure::Cancelled),
-            }
-        }
-        drop(bytes);
-        record.transfer_ms = Some(transfer_started.elapsed().as_millis() as u64);
-
-        // 3. Wait for live segments and the result.
-        let limit = Duration::from_secs_f64(
-            (range.audio_ms() as f64 / 1000.0 * self.config.scheduling.job_timeout_factor).max(120.0),
-        );
-        let deadline = tokio::time::Instant::now() + limit;
         loop {
             tokio::select! {
                 event = events_rx.recv() => match event {
-                    Some(PartEvent::Segment(segment)) => job.emit_segment(item.part, segment),
-                    Some(PartEvent::Finished(result)) => return Ok(result),
+                    Some(PartEvent::Audio(pcm)) => {
+                        received += pcm.len() as u64;
+                        if received > max_samples {
+                            cancel();
+                            return Err(failed("the peer sent far more audio than the text can have".into()));
+                        }
+                        deadline = tokio::time::Instant::now() + stall;
+                        job.add_audio(item.part, pcm);
+                    }
+                    Some(PartEvent::Finished(result)) => {
+                        if result.sample_count != received {
+                            return Err(failed(format!("audio is missing ({received} of {} samples)", result.sample_count)));
+                        }
+                        if received > 0 && result.sample_rate != job.voice.sample_rate {
+                            return Err(failed(format!("unexpected sample rate {}", result.sample_rate)));
+                        }
+                        return Ok(result);
+                    }
                     Some(PartEvent::Failed { error, retryable }) => return Err(ItemFailure::Failed { error, retryable }),
                     None => return Err(disconnected()),
                 },
                 () = conn.closed.cancelled() => return Err(disconnected()),
                 () = job.cancel.cancelled() => {
-                    let _ = conn.tx.try_send(Outbound::Json(ServerMessage::Cancel { job_id: wire_id }));
+                    cancel();
                     return Err(ItemFailure::Cancelled);
                 }
                 () = tokio::time::sleep_until(deadline) => {
-                    let _ = conn.tx.try_send(Outbound::Json(ServerMessage::Cancel { job_id: wire_id }));
-                    return Err(ItemFailure::Failed {
-                        error: format!("peer did not finish within {} seconds", limit.as_secs()),
-                        retryable: true,
-                    });
+                    cancel();
+                    return Err(failed(format!("peer sent nothing for {} seconds", stall.as_secs())));
                 }
             }
         }
@@ -1061,15 +1130,40 @@ enum ItemFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use verbarelay_protocol::crypto::PeerKeypair;
-    use verbarelay_protocol::frames::bytes_to_pcm;
-    use verbarelay_protocol::messages::Backend;
+    use phonarelay_protocol::crypto::PeerKeypair;
+    use phonarelay_protocol::frames::pcm_to_bytes;
+    use phonarelay_protocol::messages::Backend;
+
+    use crate::library::tests::test_library;
 
     fn test_config() -> Arc<ServerConfig> {
         let mut config: ServerConfig = toml::from_str(crate::config::EXAMPLE_CONFIG).unwrap();
-        config.models.default = "tiny".into();
         config.scheduling.offer_timeout_secs = 1;
         Arc::new(config)
+    }
+
+    fn scheduler_with(config: Arc<ServerConfig>) -> Arc<Scheduler> {
+        let (dir, library) = test_library();
+        // The files are not needed after the library was read.
+        drop(dir);
+        Scheduler::new(config, Arc::new(Db::open_in_memory().unwrap()), library)
+    }
+
+    fn voice(scheduler: &Scheduler) -> VoiceSpec {
+        scheduler.library.find("tiny").unwrap().spec.clone()
+    }
+
+    fn job(scheduler: &Scheduler, parts: &[&str], stream: bool, peers: PeerFilter) -> JobHandle {
+        Job::create(JobSpec {
+            voice: voice(scheduler),
+            options: SpeechOptions {
+                sentence_silence_ms: 1000,
+                ..SpeechOptions::default()
+            },
+            parts: parts.iter().map(|p| p.to_string()).collect(),
+            stream,
+            peers,
+        })
     }
 
     fn device() -> DeviceInfo {
@@ -1086,7 +1180,8 @@ mod tests {
         }
     }
 
-    /// A fake peer that answers offers and returns the number of samples it received as text.
+    /// A fake peer that answers offers and "speaks" one sample per
+    /// character, each with the character's code as value.
     fn spawn_fake_peer(
         scheduler: &Arc<Scheduler>,
         score: f64,
@@ -1103,7 +1198,7 @@ mod tests {
         scheduler.add_peer(
             conn.clone(),
             device(),
-            vec!["tiny".into()],
+            vec![voice(scheduler).model_sha256],
             false,
             Some(score),
             Some("tiny".into()),
@@ -1111,7 +1206,6 @@ mod tests {
         let peer = conn.clone();
         let handle = tokio::spawn(async move {
             let mut jobs_done = 0;
-            let mut session: Option<(Uuid, SessionKeys, Vec<u8>)> = None;
             while let Some(msg) = rx.recv().await {
                 match msg {
                     Outbound::Json(ServerMessage::Offer { job_id, .. }) => {
@@ -1123,43 +1217,38 @@ mod tests {
                             },
                         );
                     }
-                    Outbound::Json(ServerMessage::Audio {
+                    Outbound::Json(ServerMessage::Text {
                         job_id,
                         ephemeral_public_key,
-                        ..
+                        sealed,
                     }) => {
                         let eph = crypto::decode_key(&ephemeral_public_key).unwrap();
-                        session = Some((job_id, keys.open_session(eph, job_id).unwrap(), Vec::new()));
-                    }
-                    Outbound::Binary(frame) => {
-                        let chunk = AudioChunk::decode(&frame).unwrap();
-                        let (job_id, keys, buf) = session.as_mut().unwrap();
-                        buf.extend(keys.open_audio(chunk.seq, chunk.last, &chunk.ciphertext).unwrap());
-                        if chunk.last {
-                            let samples = bytes_to_pcm(buf).len();
-                            let segment = Segment {
-                                start_ms: 0,
-                                end_ms: 1000,
-                                text: format!("{samples}"),
+                        let keys = keys.open_session(eph, job_id).unwrap();
+                        let json = keys.open_text(0, true, &decode_sealed(&sealed).unwrap()).unwrap();
+                        let task: SpeechTask = serde_json::from_slice(&json).unwrap();
+                        let pcm: Vec<i16> = task.text.chars().map(|c| c as i16).collect();
+                        let mut seq = 0;
+                        for piece in pcm.chunks(4) {
+                            let frame = AudioChunk {
+                                job_id,
+                                seq,
+                                last: false,
+                                ciphertext: keys.seal_audio(seq, false, &pcm_to_bytes(piece)).unwrap(),
                             };
-                            let sealed = keys
-                                .seal_result(0, false, &serde_json::to_vec(&segment).unwrap())
-                                .unwrap();
-                            peer.handle_segment(*job_id, 0, &verbarelay_protocol::messages::encode_sealed(&sealed))
-                                .unwrap();
-                            let result = TranscriptResult {
-                                language: "en".into(),
-                                segments: vec![segment],
-                                processing_ms: 10,
-                                first_segment_ms: Some(5),
-                            };
-                            let sealed = keys
-                                .seal_result(1, true, &serde_json::to_vec(&result).unwrap())
-                                .unwrap();
-                            peer.handle_finished(*job_id, 1, &verbarelay_protocol::messages::encode_sealed(&sealed))
-                                .unwrap();
-                            jobs_done += 1;
+                            peer.handle_audio(&frame.encode()).unwrap();
+                            seq += 1;
                         }
+                        let result = SpeechResult {
+                            sample_rate: 22_050,
+                            sample_count: pcm.len() as u64,
+                            processing_ms: 10,
+                            first_audio_ms: Some(5),
+                        };
+                        let sealed = keys
+                            .seal_audio(seq, true, &serde_json::to_vec(&result).unwrap())
+                            .unwrap();
+                        peer.handle_finished(job_id, seq, &encode_sealed(&sealed)).unwrap();
+                        jobs_done += 1;
                     }
                     Outbound::Close => break,
                     _ => {}
@@ -1170,31 +1259,32 @@ mod tests {
         (conn, handle)
     }
 
+    async fn finish(outcome: oneshot::Receiver<Outcome>) -> Outcome {
+        tokio::time::timeout(Duration::from_secs(10), outcome)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Audio of the fake peers as text; a second of silence as a bar.
+    fn said(pcm: &[i16]) -> String {
+        let text: String = pcm.iter().map(|s| char::from(*s as u8)).collect();
+        text.replace(&"\0".repeat(22_050), "|")
+    }
+
     #[tokio::test]
     async fn highest_score_gets_the_job_and_results_are_encrypted_end_to_end() {
-        let db = Arc::new(Db::open_in_memory().unwrap());
-        let scheduler = Scheduler::new(test_config(), db);
+        let scheduler = scheduler_with(test_config());
         tokio::spawn(scheduler.clone().run());
 
         let (slow, slow_handle) = spawn_fake_peer(&scheduler, 2.0, true);
         let (fast, fast_handle) = spawn_fake_peer(&scheduler, 20.0, true);
 
-        let pcm = vec![1i16; 16_000 * 3];
-        let handle = Job::create(
-            verbarelay_protocol::models::find("tiny"),
-            None,
-            false,
-            pcm,
-            &[],
-            PeerFilter::default(),
-        );
+        let handle = job(&scheduler, &["Hello there."], false, PeerFilter::default());
         scheduler.submit(handle.job.clone());
-        let results = tokio::time::timeout(Duration::from_secs(5), handle.outcome)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(results[0].segments[0].text, "48000");
+        let speech = finish(handle.outcome).await.unwrap();
+        assert_eq!(said(&speech.pcm), "Hello there.");
+        assert_eq!(speech.samples, 12);
 
         let _ = slow.tx.send(Outbound::Close).await;
         let _ = fast.tx.send(Outbound::Close).await;
@@ -1203,19 +1293,14 @@ mod tests {
     }
 
     async fn run_filtered(scheduler: &Arc<Scheduler>, filter: PeerFilter) -> Outcome {
-        let pcm = vec![1i16; 16_000 * 3];
-        let handle = Job::create(verbarelay_protocol::models::find("tiny"), None, false, pcm, &[], filter);
+        let handle = job(scheduler, &["Hello there."], false, filter);
         scheduler.submit(handle.job.clone());
-        tokio::time::timeout(Duration::from_secs(5), handle.outcome)
-            .await
-            .unwrap()
-            .unwrap()
+        finish(handle.outcome).await
     }
 
     #[tokio::test]
     async fn restricted_jobs_only_run_on_the_requested_peer() {
-        let db = Arc::new(Db::open_in_memory().unwrap());
-        let scheduler = Scheduler::new(test_config(), db);
+        let scheduler = scheduler_with(test_config());
         tokio::spawn(scheduler.clone().run());
         let (slow, slow_handle) = spawn_fake_peer(&scheduler, 2.0, true);
         let (fast, fast_handle) = spawn_fake_peer(&scheduler, 20.0, true);
@@ -1239,8 +1324,7 @@ mod tests {
 
     #[tokio::test]
     async fn required_peer_that_declines_fails_the_job_without_using_others() {
-        let db = Arc::new(Db::open_in_memory().unwrap());
-        let scheduler = Scheduler::new(test_config(), db);
+        let scheduler = scheduler_with(test_config());
         tokio::spawn(scheduler.clone().run());
         let (grumpy, _) = spawn_fake_peer(&scheduler, 1.0, false);
         let (good, good_handle) = spawn_fake_peer(&scheduler, 50.0, true);
@@ -1267,7 +1351,7 @@ mod tests {
     async fn required_peers_that_are_not_connected_keep_the_job_waiting() {
         let mut config = (*test_config()).clone();
         config.scheduling.queue_timeout_secs = 2;
-        let scheduler = Scheduler::new(Arc::new(config), Arc::new(Db::open_in_memory().unwrap()));
+        let scheduler = scheduler_with(Arc::new(config));
         tokio::spawn(scheduler.clone().run());
         let (grumpy, _) = spawn_fake_peer(&scheduler, 1.0, false);
 
@@ -1283,7 +1367,7 @@ mod tests {
     async fn required_peer_gets_retries_and_the_caller_sees_why_it_failed() {
         let mut config = (*test_config()).clone();
         config.scheduling.max_attempts = 2;
-        let scheduler = Scheduler::new(Arc::new(config), Arc::new(Db::open_in_memory().unwrap()));
+        let scheduler = scheduler_with(Arc::new(config));
         tokio::spawn(scheduler.clone().run());
         let (tx, mut rx) = mpsc::channel(64);
         let conn = Arc::new(PeerConn::new(
@@ -1295,7 +1379,7 @@ mod tests {
         scheduler.add_peer(
             conn.clone(),
             device(),
-            vec!["tiny".into()],
+            vec![voice(&scheduler).model_sha256],
             false,
             Some(1.0),
             Some("tiny".into()),
@@ -1338,8 +1422,7 @@ mod tests {
 
     #[tokio::test]
     async fn declining_required_peer_reason_reaches_the_caller() {
-        let db = Arc::new(Db::open_in_memory().unwrap());
-        let scheduler = Scheduler::new(test_config(), db);
+        let scheduler = scheduler_with(test_config());
         tokio::spawn(scheduler.clone().run());
         let (grumpy, _) = spawn_fake_peer(&scheduler, 1.0, false);
         let require = PeerFilter {
@@ -1352,33 +1435,32 @@ mod tests {
 
     #[tokio::test]
     async fn idle_peer_count_includes_the_prefer_fallback() {
-        let scheduler = Scheduler::new(test_config(), Arc::new(Db::open_in_memory().unwrap()));
+        let scheduler = scheduler_with(test_config());
         let (a, _) = spawn_fake_peer(&scheduler, 1.0, true);
         let (b, _) = spawn_fake_peer(&scheduler, 2.0, true);
         let _ = spawn_fake_peer(&scheduler, 3.0, true);
-        let model = verbarelay_protocol::models::find("tiny");
+        let voice = voice(&scheduler);
         let require = PeerFilter {
             only: vec!["offline-box".into()],
             exclude: vec![a.name.clone()],
             ..PeerFilter::default()
         };
-        assert_eq!(scheduler.idle_peers_for(model.as_ref(), &require), 0);
+        assert_eq!(scheduler.idle_peers_for(&voice, &require), 0);
         let prefer = PeerFilter {
             prefer: true,
             ..require
         };
-        assert_eq!(scheduler.idle_peers_for(model.as_ref(), &prefer), 2);
+        assert_eq!(scheduler.idle_peers_for(&voice, &prefer), 2);
         let only_b = PeerFilter {
             only: vec![b.name.clone()],
             ..PeerFilter::default()
         };
-        assert_eq!(scheduler.idle_peers_for(model.as_ref(), &only_b), 1);
+        assert_eq!(scheduler.idle_peers_for(&voice, &only_b), 1);
     }
 
     #[tokio::test]
     async fn preferred_peer_that_is_busy_falls_back_to_a_free_peer() {
-        let db = Arc::new(Db::open_in_memory().unwrap());
-        let scheduler = Scheduler::new(test_config(), db);
+        let scheduler = scheduler_with(test_config());
         tokio::spawn(scheduler.clone().run());
         let (preferred, preferred_handle) = spawn_fake_peer(&scheduler, 50.0, true);
         let (other, other_handle) = spawn_fake_peer(&scheduler, 1.0, true);
@@ -1405,37 +1487,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn declined_offers_move_to_the_next_peer_and_parts_get_offsets() {
-        let db = Arc::new(Db::open_in_memory().unwrap());
-        let scheduler = Scheduler::new(test_config(), db);
+    async fn declined_offers_move_to_the_next_peer_and_parts_are_joined_in_order() {
+        let scheduler = scheduler_with(test_config());
         tokio::spawn(scheduler.clone().run());
 
         let (_grumpy, _) = spawn_fake_peer(&scheduler, 50.0, false);
         let (_a, _) = spawn_fake_peer(&scheduler, 10.0, true);
         let (_b, _) = spawn_fake_peer(&scheduler, 9.0, true);
 
-        let pcm = vec![1i16; 16_000 * 10];
-        let mut handle = Job::create(
-            verbarelay_protocol::models::find("tiny"),
-            None,
-            false,
-            pcm,
-            &[16_000 * 4],
-            PeerFilter::default(),
-        );
+        let mut handle = job(&scheduler, &["First part.", "Second."], false, PeerFilter::default());
         scheduler.submit(handle.job.clone());
-        let results = tokio::time::timeout(Duration::from_secs(5), handle.outcome)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(results.len(), 2);
-        assert_eq!(results[0].segments[0].text, "64000");
-        assert_eq!(results[1].segments[0].text, "96000");
-        assert_eq!(
-            results[1].segments[0].start_ms, 4000,
-            "second part is shifted by its offset"
-        );
+        let speech = finish(handle.outcome).await.unwrap();
+        assert_eq!(said(&speech.pcm), "First part.|Second.");
 
         let mut assigned = 0;
         while let Ok(event) = handle.events.try_recv() {
@@ -1449,8 +1512,7 @@ mod tests {
 
     #[tokio::test]
     async fn busy_peers_are_asked_again() {
-        let db = Arc::new(Db::open_in_memory().unwrap());
-        let scheduler = Scheduler::new(test_config(), db);
+        let scheduler = scheduler_with(test_config());
         tokio::spawn(scheduler.clone().run());
         // The only peer declines with "busy" first and accepts afterwards.
         let keys = PeerKeypair::generate();
@@ -1459,7 +1521,7 @@ mod tests {
         scheduler.add_peer(
             conn.clone(),
             device(),
-            vec!["tiny".into()],
+            vec![voice(&scheduler).model_sha256],
             false,
             Some(1.0),
             Some("tiny".into()),
@@ -1502,19 +1564,9 @@ mod tests {
                 }
             }
         });
-        let handle = Job::create(
-            verbarelay_protocol::models::find("tiny"),
-            None,
-            false,
-            vec![0; 16_000],
-            &[],
-            PeerFilter::default(),
-        );
+        let handle = job(&scheduler, &["Hello."], false, PeerFilter::default());
         scheduler.submit(handle.job.clone());
-        let outcome = tokio::time::timeout(Duration::from_secs(10), handle.outcome)
-            .await
-            .unwrap()
-            .unwrap();
+        let outcome = finish(handle.outcome).await;
         // Reached the second offer: the job ran (and was failed on purpose).
         assert!(outcome.unwrap_err().contains("done testing"));
     }
@@ -1523,14 +1575,149 @@ mod tests {
     async fn queue_timeout_fails_the_job() {
         let mut config = (*test_config()).clone();
         config.scheduling.queue_timeout_secs = 0;
-        let scheduler = Scheduler::new(Arc::new(config), Arc::new(Db::open_in_memory().unwrap()));
+        let scheduler = scheduler_with(Arc::new(config));
         tokio::spawn(scheduler.clone().run());
-        let handle = Job::create(None, None, false, vec![0; 16_000], &[], PeerFilter::default());
+        let handle = job(&scheduler, &["Hello."], false, PeerFilter::default());
         scheduler.submit(handle.job.clone());
-        let outcome = tokio::time::timeout(Duration::from_secs(5), handle.outcome)
-            .await
-            .unwrap()
-            .unwrap();
+        let outcome = finish(handle.outcome).await;
         assert!(outcome.unwrap_err().contains("no peer"));
+    }
+
+    fn streamed(events: &mut mpsc::UnboundedReceiver<JobEvent>) -> String {
+        let mut pcm = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let JobEvent::Audio(piece) = event {
+                pcm.extend(piece);
+            }
+        }
+        said(&pcm)
+    }
+
+    fn codes(text: &str) -> Vec<i16> {
+        text.chars().map(|c| c as i16).collect()
+    }
+
+    #[tokio::test]
+    async fn streamed_audio_stays_in_order_and_is_never_repeated() {
+        let scheduler = scheduler_with(test_config());
+        let mut handle = job(&scheduler, &["one", "two", "three"], true, PeerFilter::default());
+        let job = &handle.job;
+        for part in 0..3 {
+            job.begin_part(part);
+        }
+        // The second part is ready first and has to wait.
+        job.add_audio(1, codes("two"));
+        job.complete_part(1, 1);
+        assert_eq!(streamed(&mut handle.events), "");
+        job.add_audio(0, codes("on"));
+        assert_eq!(streamed(&mut handle.events), "on");
+        // The first part fails and is spoken again: only the rest is new.
+        job.begin_part(0);
+        job.add_audio(0, codes("o"));
+        job.add_audio(0, codes("ne"));
+        assert_eq!(streamed(&mut handle.events), "e");
+        job.complete_part(0, 1);
+        assert_eq!(streamed(&mut handle.events), "|two|");
+        job.add_audio(2, codes("three"));
+        assert_eq!(streamed(&mut handle.events), "three");
+        job.complete_part(2, 1);
+        let speech = finish(handle.outcome).await.unwrap();
+        assert!(speech.pcm.is_empty());
+        assert_eq!(speech.samples, 11 + 2 * 22_050);
+    }
+
+    #[tokio::test]
+    async fn collected_audio_only_contains_the_last_attempt() {
+        let scheduler = scheduler_with(test_config());
+        let handle = job(&scheduler, &["one", "two"], false, PeerFilter::default());
+        let job = &handle.job;
+        job.begin_part(0);
+        job.begin_part(1);
+        job.add_audio(0, codes("bro"));
+        job.begin_part(0);
+        job.add_audio(1, codes("two"));
+        job.complete_part(1, 1);
+        job.add_audio(0, codes("one"));
+        job.complete_part(0, 1);
+        assert_eq!(said(&finish(handle.outcome).await.unwrap().pcm), "one|two");
+    }
+
+    #[tokio::test]
+    async fn missing_or_tampered_audio_is_rejected() {
+        let scheduler = scheduler_with(test_config());
+        let (tx, _rx) = mpsc::channel(4);
+        let peer_keys = PeerKeypair::generate();
+        let conn = PeerConn::new(Uuid::new_v4(), "p".into(), peer_keys.public_bytes(), tx);
+        let id = Uuid::new_v4();
+        let (eph, keys) = crypto::create_session(conn.public_key, id).unwrap();
+        let theirs = peer_keys.open_session(eph, id).unwrap();
+        let (events, mut received) = mpsc::unbounded_channel();
+        conn.register(
+            id,
+            Arc::new(ActiveJob {
+                keys: Arc::new(keys),
+                last_seq: Mutex::new(None),
+                events,
+            }),
+        );
+        let frame = |seq: u32| {
+            AudioChunk {
+                job_id: id,
+                seq,
+                last: false,
+                ciphertext: theirs.seal_audio(seq, false, &[1, 0]).unwrap(),
+            }
+            .encode()
+        };
+        conn.handle_audio(&frame(0)).unwrap();
+        assert!(matches!(conn.handle_audio(&frame(0)), Err(ResultError::Sequence)));
+        assert!(matches!(conn.handle_audio(&frame(2)), Err(ResultError::Sequence)));
+        let mut tampered = frame(1);
+        *tampered.last_mut().unwrap() ^= 1;
+        assert!(matches!(conn.handle_audio(&tampered), Err(ResultError::Crypto(_))));
+        conn.handle_audio(&frame(1)).unwrap();
+        assert!(matches!(received.try_recv(), Ok(PartEvent::Audio(pcm)) if pcm == [1]));
+        assert!(matches!(
+            received.try_recv(),
+            Ok(PartEvent::Failed { retryable: true, .. })
+        ));
+        drop(scheduler);
+    }
+
+    #[tokio::test]
+    async fn peers_without_the_voice_wait_until_they_have_it() {
+        let scheduler = scheduler_with(test_config());
+        tokio::spawn(scheduler.clone().run());
+        let (peer, _) = spawn_fake_peer(&scheduler, 5.0, true);
+        scheduler.update_voices(peer.id, vec![]);
+        let handle = job(&scheduler, &["Hello."], false, PeerFilter::default());
+        scheduler.submit(handle.job.clone());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!handle.job.is_done());
+        scheduler.update_voices(peer.id, vec![voice(&scheduler).model_sha256]);
+        assert_eq!(said(&finish(handle.outcome).await.unwrap().pcm), "Hello.");
+    }
+
+    #[tokio::test]
+    async fn new_voices_are_announced_and_a_new_benchmark_voice_is_measured() {
+        let (dir, library) = test_library();
+        let scheduler = Scheduler::new(test_config(), Arc::new(Db::open_in_memory().unwrap()), library);
+        let (tx, mut rx) = mpsc::channel(16);
+        let conn = Arc::new(PeerConn::new(Uuid::new_v4(), "p".into(), [9; 32], tx));
+        let request = scheduler.add_peer(conn, device(), vec![], false, Some(3.0), Some("tiny".into()));
+        assert!(request.is_none(), "the stored score is still valid");
+
+        std::fs::remove_file(dir.path().join("tiny.onnx")).unwrap();
+        assert!(scheduler.library.refresh().unwrap());
+        scheduler.voices_changed();
+        assert!(matches!(
+            rx.recv().await,
+            Some(Outbound::Json(ServerMessage::Voices { voices })) if voices.len() == 1
+        ));
+        assert!(matches!(
+            rx.recv().await,
+            Some(Outbound::Json(ServerMessage::RunBenchmark { request })) if request.voice.name == "other"
+        ));
+        assert_eq!(scheduler.peer_statuses()[0].score, None);
     }
 }

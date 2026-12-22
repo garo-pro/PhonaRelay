@@ -5,17 +5,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
+use axum::body::Body;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, State};
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
+use phonarelay_protocol::crypto::decode_key;
+use phonarelay_protocol::messages::{EnrollRequest, EnrollResponse, PeerMessage, ServerMessage, VoiceList};
+use phonarelay_protocol::{PEER_TOKEN_PREFIX, PROTOCOL_VERSION};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
-use verbarelay_protocol::crypto::decode_key;
-use verbarelay_protocol::messages::{EnrollRequest, EnrollResponse, PeerMessage, ServerMessage};
-use verbarelay_protocol::{PEER_TOKEN_PREFIX, PROTOCOL_VERSION};
 
 use crate::app::{ApiError, SharedState};
 use crate::auth;
@@ -79,6 +80,73 @@ pub async fn enroll(
     }))
 }
 
+/// The peer a request's token belongs to.
+fn authenticate(app: &SharedState, addr: SocketAddr, headers: &HeaderMap) -> Result<PeerRow, ApiError> {
+    let token = auth::bearer(headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()))
+        .ok_or_else(ApiError::unauthorized)?;
+    let peer = app
+        .db
+        .peer_by_token_hash(&auth::hash_token(token))
+        .map_err(ApiError::internal)?;
+    peer.ok_or_else(|| {
+        let ip = app.client_ip(addr, headers);
+        warn!(%ip, token = %auth::redact(token), "peer request with an unknown or expired token");
+        ApiError::unauthorized()
+    })
+}
+
+/// `GET /api/v1/peers/voices`: the voices every peer should have.
+pub async fn voices(
+    State(app): State<SharedState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<VoiceList>, ApiError> {
+    authenticate(&app, addr, &headers)?;
+    Ok(Json(VoiceList {
+        voices: app.library.specs(),
+        benchmark: app.library.benchmark_voice(),
+    }))
+}
+
+/// `GET /api/v1/peers/voices/{name}/model` and `/config`: a voice's files.
+pub async fn voice_file(
+    State(app): State<SharedState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Path((name, part)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let peer = authenticate(&app, addr, &headers)?;
+    let not_found = || ApiError::new(StatusCode::NOT_FOUND, "there is no such voice");
+    // Only names from the library are ever opened, so the path cannot leave its directory.
+    let voice = app
+        .library
+        .voices()
+        .into_iter()
+        .find(|v| v.spec.name == name)
+        .ok_or_else(not_found)?;
+    let (path, size) = match part.as_str() {
+        "model" => (&voice.model_path, voice.spec.model_size),
+        "config" => (&voice.config_path, voice.spec.config_size),
+        _ => return Err(not_found()),
+    };
+    let file = tokio::fs::File::open(path).await.map_err(|_| not_found())?;
+    if file.metadata().await.map_err(ApiError::internal)?.len() != size {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the voice is being replaced; try again shortly",
+        ));
+    }
+    info!(peer = %peer.name, voice = %name, %part, "sending voice file");
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            (header::CONTENT_LENGTH, size.to_string()),
+        ],
+        Body::from_stream(tokio_util::io::ReaderStream::with_capacity(file, 256 * 1024)),
+    )
+        .into_response())
+}
+
 /// `GET /api/v1/peers/connect`: the peer WebSocket (authenticated with the peer token).
 pub async fn connect(
     State(app): State<SharedState>,
@@ -86,17 +154,7 @@ pub async fn connect(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
-    let token = auth::bearer(headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()))
-        .ok_or_else(ApiError::unauthorized)?;
-    let Some(peer) = app
-        .db
-        .peer_by_token_hash(&auth::hash_token(token))
-        .map_err(ApiError::internal)?
-    else {
-        let ip = app.client_ip(addr, &headers);
-        warn!(%ip, token = %auth::redact(token), "peer connection with an unknown or expired token");
-        return Err(ApiError::unauthorized());
-    };
+    let peer = authenticate(&app, addr, &headers)?;
     let public_key = decode_key(&peer.public_key).map_err(ApiError::internal)?;
     Ok(ws
         .max_message_size(MAX_MESSAGE_SIZE)
@@ -129,7 +187,7 @@ async fn run_peer(app: SharedState, peer: PeerRow, public_key: [u8; 32], socket:
         protocol_version,
         client_version,
         device,
-        models,
+        voices,
         busy,
     }) = hello
     else {
@@ -155,8 +213,8 @@ async fn run_peer(app: SharedState, peer: PeerRow, public_key: [u8; 32], socket:
     {
         warn!("storing peer hello failed: {e:#}");
     }
-    let (stored_score, stored_model) = if peer.backend.as_deref() == Some(backend.as_str()) {
-        (peer.score, peer.score_model.clone())
+    let (stored_score, stored_voice) = if peer.backend.as_deref() == Some(backend.as_str()) {
+        (peer.score, peer.score_voice.clone())
     } else {
         (None, None)
     };
@@ -166,11 +224,11 @@ async fn run_peer(app: SharedState, peer: PeerRow, public_key: [u8; 32], socket:
     let accelerator = device.accelerator.clone();
     let benchmark = app
         .scheduler
-        .add_peer(conn.clone(), device, models, busy, stored_score, stored_model);
+        .add_peer(conn.clone(), device, voices, busy, stored_score, stored_voice);
     let welcome = ServerMessage::Welcome {
         peer_id: peer.id,
         server_version: env!("CARGO_PKG_VERSION").to_string(),
-        policy: app.scheduler.policy(),
+        voices: app.library.specs(),
         benchmark,
     };
     if send_json(&mut sink, &welcome).await.is_err() {
@@ -189,7 +247,6 @@ async fn run_peer(app: SharedState, peer: PeerRow, public_key: [u8; 32], socket:
                 out = rx.recv() => {
                     let result = match out {
                         Some(Outbound::Json(msg)) => send_json(&mut sink, &msg).await,
-                        Some(Outbound::Binary(bytes)) => sink.send(Message::Binary(bytes.into())).await,
                         Some(Outbound::Close) | None => {
                             let _ = sink.close().await;
                             break;
@@ -256,6 +313,11 @@ async fn run_peer(app: SharedState, peer: PeerRow, public_key: [u8; 32], socket:
                 Ok(msg) => handle_message(&app, &conn, msg),
                 Err(e) => warn!(peer = %peer.name, "invalid message: {e}"),
             },
+            Message::Binary(frame) => {
+                if let Err(e) = conn.handle_audio(&frame) {
+                    warn!(peer = %peer.name, "rejected audio: {e}");
+                }
+            }
             Message::Close(_) => break,
             // Pings are answered automatically; any frame counts as a sign of life.
             _ => {}
@@ -276,18 +338,13 @@ async fn run_peer(app: SharedState, peer: PeerRow, public_key: [u8; 32], socket:
 fn handle_message(app: &SharedState, conn: &Arc<PeerConn>, msg: PeerMessage) {
     match msg {
         PeerMessage::Hello { .. } => warn!(peer = %conn.name, "duplicate hello ignored"),
-        PeerMessage::Models { models } => {
-            debug!(peer = %conn.name, ?models, "models updated");
-            app.scheduler.update_models(conn.id, models);
+        PeerMessage::Voices { voices } => {
+            debug!(peer = %conn.name, voices = voices.len(), "voices updated");
+            app.scheduler.update_voices(conn.id, voices);
         }
         PeerMessage::Benchmark { result } => app.scheduler.update_benchmark(conn.id, result),
         PeerMessage::OfferReply { job_id, accept, reason } => {
             conn.resolve_offer(job_id, OfferAnswer { accept, reason });
-        }
-        PeerMessage::Segment { job_id, seq, sealed } => {
-            if let Err(e) = conn.handle_segment(job_id, seq, &sealed) {
-                warn!(peer = %conn.name, %job_id, "rejected segment: {e}");
-            }
         }
         PeerMessage::JobFinished { job_id, seq, sealed } => {
             if let Err(e) = conn.handle_finished(job_id, seq, &sealed) {

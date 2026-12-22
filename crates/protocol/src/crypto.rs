@@ -6,14 +6,14 @@
 //! exchange with the peer's public key and derives two independent
 //! ChaCha20-Poly1305 keys with HKDF-SHA256 (salt = job id):
 //!
-//! * the audio key (server -> peer)
-//! * the result key (peer -> server)
+//! * the text key (server -> peer)
+//! * the audio key (peer -> server)
 //!
 //! Because every job uses fresh key material, nonces are simple counters. The job
 //! id, the chunk sequence number and a "last chunk" flag are bound as associated
 //! data, so chunks cannot be reordered, replayed into another job or truncated.
 //!
-//! This layer is in addition to TLS: audio stays encrypted even if TLS is
+//! This layer is in addition to TLS: text stays encrypted even if TLS is
 //! terminated by a reverse proxy, and only the selected peer can decrypt it.
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -24,8 +24,8 @@ use uuid::Uuid;
 use x25519_dalek::{EphemeralSecret, PublicKey, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-const AUDIO_INFO: &[u8] = b"verbarelay/v1/audio";
-const RESULT_INFO: &[u8] = b"verbarelay/v1/result";
+const TEXT_INFO: &[u8] = b"phonarelay/v1/text";
+const AUDIO_INFO: &[u8] = b"phonarelay/v1/audio";
 
 /// Errors of the crypto layer.
 #[derive(Debug, thiserror::Error)]
@@ -97,8 +97,8 @@ pub fn create_session(peer_public: [u8; 32], job_id: Uuid) -> Result<([u8; 32], 
 /// The two symmetric keys of one job.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct SessionKeys {
+    text: [u8; 32],
     audio: [u8; 32],
-    result: [u8; 32],
     #[zeroize(skip)]
     job_id: Uuid,
 }
@@ -106,32 +106,31 @@ pub struct SessionKeys {
 impl SessionKeys {
     fn derive(shared: &[u8; 32], job_id: Uuid) -> Result<Self, CryptoError> {
         let hk = Hkdf::<Sha256>::new(Some(job_id.as_bytes()), shared);
+        let mut text = [0u8; 32];
         let mut audio = [0u8; 32];
-        let mut result = [0u8; 32];
+        hk.expand(TEXT_INFO, &mut text).map_err(|_| CryptoError::InvalidKey)?;
         hk.expand(AUDIO_INFO, &mut audio).map_err(|_| CryptoError::InvalidKey)?;
-        hk.expand(RESULT_INFO, &mut result)
-            .map_err(|_| CryptoError::InvalidKey)?;
-        Ok(Self { audio, result, job_id })
+        Ok(Self { text, audio, job_id })
     }
 
-    /// Encrypts an audio chunk (server side).
+    /// Encrypts a text chunk (server side).
+    pub fn seal_text(&self, seq: u32, last: bool, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        seal(&self.text, self.job_id, seq, last, plaintext)
+    }
+
+    /// Decrypts a text chunk (peer side).
+    pub fn open_text(&self, seq: u32, last: bool, ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        open(&self.text, self.job_id, seq, last, ciphertext)
+    }
+
+    /// Encrypts an audio message (peer side).
     pub fn seal_audio(&self, seq: u32, last: bool, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
         seal(&self.audio, self.job_id, seq, last, plaintext)
     }
 
-    /// Decrypts an audio chunk (peer side).
+    /// Decrypts an audio message (server side).
     pub fn open_audio(&self, seq: u32, last: bool, ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
         open(&self.audio, self.job_id, seq, last, ciphertext)
-    }
-
-    /// Encrypts a result message (peer side).
-    pub fn seal_result(&self, seq: u32, last: bool, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        seal(&self.result, self.job_id, seq, last, plaintext)
-    }
-
-    /// Decrypts a result message (server side).
-    pub fn open_result(&self, seq: u32, last: bool, ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        open(&self.result, self.job_id, seq, last, ciphertext)
     }
 }
 
@@ -205,11 +204,11 @@ mod tests {
         let (eph, server_keys) = create_session(peer.public_bytes(), job).unwrap();
         let peer_keys = peer.open_session(eph, job).unwrap();
 
-        let sealed = server_keys.seal_audio(0, true, b"pcm data").unwrap();
-        assert_eq!(peer_keys.open_audio(0, true, &sealed).unwrap(), b"pcm data");
+        let sealed = server_keys.seal_text(0, true, b"pcm data").unwrap();
+        assert_eq!(peer_keys.open_text(0, true, &sealed).unwrap(), b"pcm data");
 
-        let result = peer_keys.seal_result(3, false, b"hello").unwrap();
-        assert_eq!(server_keys.open_result(3, false, &result).unwrap(), b"hello");
+        let audio = peer_keys.seal_audio(3, false, b"hello").unwrap();
+        assert_eq!(server_keys.open_audio(3, false, &audio).unwrap(), b"hello");
     }
 
     #[test]
@@ -218,18 +217,18 @@ mod tests {
         let job = Uuid::new_v4();
         let (eph, server_keys) = create_session(peer.public_bytes(), job).unwrap();
         let peer_keys = peer.open_session(eph, job).unwrap();
-        let sealed = server_keys.seal_audio(1, false, b"chunk").unwrap();
+        let sealed = server_keys.seal_text(1, false, b"chunk").unwrap();
 
         // Wrong sequence number, wrong last flag, other job, other direction.
-        assert!(peer_keys.open_audio(2, false, &sealed).is_err());
-        assert!(peer_keys.open_audio(1, true, &sealed).is_err());
+        assert!(peer_keys.open_text(2, false, &sealed).is_err());
+        assert!(peer_keys.open_text(1, true, &sealed).is_err());
         assert!(
             peer.open_session(eph, Uuid::new_v4())
                 .unwrap()
-                .open_audio(1, false, &sealed)
+                .open_text(1, false, &sealed)
                 .is_err()
         );
-        assert!(peer_keys.open_result(1, false, &sealed).is_err());
+        assert!(peer_keys.open_audio(1, false, &sealed).is_err());
     }
 
     #[test]
@@ -238,12 +237,12 @@ mod tests {
         let attacker = PeerKeypair::generate();
         let job = Uuid::new_v4();
         let (eph, server_keys) = create_session(peer.public_bytes(), job).unwrap();
-        let sealed = server_keys.seal_audio(0, true, b"secret").unwrap();
+        let sealed = server_keys.seal_text(0, true, b"secret").unwrap();
         assert!(
             attacker
                 .open_session(eph, job)
                 .unwrap()
-                .open_audio(0, true, &sealed)
+                .open_text(0, true, &sealed)
                 .is_err()
         );
     }

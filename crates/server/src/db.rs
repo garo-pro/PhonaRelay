@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS peers (
     device_json    TEXT,
     backend        TEXT,
     score          REAL,
-    score_model    TEXT
+    score_voice    TEXT
 );
 
 CREATE TABLE IF NOT EXISTS api_tokens (
@@ -46,10 +46,10 @@ CREATE TABLE IF NOT EXISTS jobs (
     created_at        INTEGER NOT NULL,
     finished_at       INTEGER,
     status            TEXT NOT NULL,
-    model             TEXT,
-    language          TEXT,
+    voice             TEXT NOT NULL,
+    language          TEXT NOT NULL,
+    text_chars        INTEGER NOT NULL,
     audio_ms          INTEGER NOT NULL,
-    words             INTEGER,
     parts             INTEGER NOT NULL,
     queue_ms          INTEGER,
     total_ms          INTEGER,
@@ -64,11 +64,11 @@ CREATE TABLE IF NOT EXISTS job_parts (
     peer_id          TEXT,
     created_at       INTEGER NOT NULL,
     status           TEXT NOT NULL,
+    text_chars       INTEGER NOT NULL,
     audio_ms         INTEGER NOT NULL,
     offer_ms         INTEGER,
-    transfer_ms      INTEGER,
     processing_ms    INTEGER,
-    first_segment_ms INTEGER,
+    first_audio_ms   INTEGER,
     error            TEXT
 );
 CREATE INDEX IF NOT EXISTS job_parts_created ON job_parts(created_at);
@@ -95,7 +95,7 @@ pub struct PeerRow {
     pub device_json: Option<String>,
     pub backend: Option<String>,
     pub score: Option<f64>,
-    pub score_model: Option<String>,
+    pub score_voice: Option<String>,
 }
 
 /// A stored API token (without the secret).
@@ -116,10 +116,11 @@ pub struct JobRecord {
     pub api_token_id: Uuid,
     pub created_at: i64,
     pub status: &'static str,
-    pub model: Option<String>,
-    pub language: Option<String>,
+    pub voice: String,
+    pub language: String,
+    pub text_chars: u64,
+    /// 0 for failed jobs.
     pub audio_ms: u64,
-    pub words: Option<u64>,
     pub parts: usize,
     pub queue_ms: Option<u64>,
     pub total_ms: u64,
@@ -134,11 +135,12 @@ pub struct PartRecord {
     pub job_id: Uuid,
     pub peer_id: Option<Uuid>,
     pub status: &'static str,
+    pub text_chars: u64,
+    /// 0 unless the attempt succeeded.
     pub audio_ms: u64,
     pub offer_ms: Option<u64>,
-    pub transfer_ms: Option<u64>,
     pub processing_ms: Option<u64>,
-    pub first_segment_ms: Option<u64>,
+    pub first_audio_ms: Option<u64>,
     pub error: Option<String>,
 }
 
@@ -204,7 +206,7 @@ impl Db {
     }
 
     const PEER_COLUMNS: &'static str =
-        "id, name, public_key, created_at, last_seen, client_version, device_json, backend, score, score_model";
+        "id, name, public_key, created_at, last_seen, client_version, device_json, backend, score, score_voice";
 
     fn peer_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PeerRow> {
         Ok(PeerRow {
@@ -217,7 +219,7 @@ impl Db {
             device_json: row.get(6)?,
             backend: row.get(7)?,
             score: row.get(8)?,
-            score_model: row.get(9)?,
+            score_voice: row.get(9)?,
         })
     }
 
@@ -257,7 +259,7 @@ impl Db {
         self.conn().execute(
             "UPDATE peers SET client_version = ?2, device_json = ?3, last_seen = ?4,
                  score = CASE WHEN backend IS ?5 THEN score ELSE NULL END,
-                 score_model = CASE WHEN backend IS ?5 THEN score_model ELSE NULL END,
+                 score_voice = CASE WHEN backend IS ?5 THEN score_voice ELSE NULL END,
                  backend = ?5
              WHERE id = ?1",
             params![id.to_string(), client_version, device_json, now(), backend],
@@ -265,10 +267,10 @@ impl Db {
         Ok(())
     }
 
-    pub fn update_peer_score(&self, id: Uuid, score: f64, model: &str) -> anyhow::Result<()> {
+    pub fn update_peer_score(&self, id: Uuid, score: f64, voice: &str) -> anyhow::Result<()> {
         self.conn().execute(
-            "UPDATE peers SET score = ?2, score_model = ?3 WHERE id = ?1",
-            params![id.to_string(), score, model],
+            "UPDATE peers SET score = ?2, score_voice = ?3 WHERE id = ?1",
+            params![id.to_string(), score, voice],
         )?;
         Ok(())
     }
@@ -385,7 +387,7 @@ impl Db {
 
     pub fn record_job(&self, job: &JobRecord) -> anyhow::Result<()> {
         self.conn().execute(
-            "INSERT OR REPLACE INTO jobs (id, api_token_id, created_at, finished_at, status, model, language, audio_ms, words, parts,
+            "INSERT OR REPLACE INTO jobs (id, api_token_id, created_at, finished_at, status, voice, language, text_chars, audio_ms, parts,
                                           queue_ms, total_ms, override_rejected, error)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
@@ -394,10 +396,10 @@ impl Db {
                 job.created_at,
                 now(),
                 job.status,
-                job.model,
+                job.voice,
                 job.language,
+                to_i64(job.text_chars),
                 to_i64(job.audio_ms),
-                job.words.map(to_i64),
                 job.parts as i64,
                 job.queue_ms.map(to_i64),
                 to_i64(job.total_ms),
@@ -410,7 +412,7 @@ impl Db {
 
     pub fn record_part(&self, part: &PartRecord) -> anyhow::Result<()> {
         self.conn().execute(
-            "INSERT INTO job_parts (id, job_id, peer_id, created_at, status, audio_ms, offer_ms, transfer_ms, processing_ms, first_segment_ms, error)
+            "INSERT INTO job_parts (id, job_id, peer_id, created_at, status, text_chars, audio_ms, offer_ms, processing_ms, first_audio_ms, error)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 part.id.to_string(),
@@ -418,11 +420,11 @@ impl Db {
                 part.peer_id.map(|p| p.to_string()),
                 now(),
                 part.status,
+                to_i64(part.text_chars),
                 to_i64(part.audio_ms),
                 part.offer_ms.map(to_i64),
-                part.transfer_ms.map(to_i64),
                 part.processing_ms.map(to_i64),
-                part.first_segment_ms.map(to_i64),
+                part.first_audio_ms.map(to_i64),
                 part.error,
             ],
         )?;
@@ -447,8 +449,8 @@ mod tests {
         assert_eq!(db.peer_by_token_hash("hash").unwrap().unwrap().id, id);
         assert!(db.peer_by_token_hash("other").unwrap().is_none());
 
-        db.update_peer_hello(id, "0.1.1", "{}", "cuda").unwrap();
-        db.update_peer_score(id, 25.0, "large-v3-turbo").unwrap();
+        db.update_peer_hello(id, "0.1.1", "{}", "directml").unwrap();
+        db.update_peer_score(id, 25.0, "en_US-lessac-medium").unwrap();
         let row = db.peer_by_token_hash("hash").unwrap().unwrap();
         assert_eq!(row.score, Some(25.0));
 

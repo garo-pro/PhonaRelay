@@ -1,6 +1,6 @@
 [package]
-name = "verbarelay-protocol"
-description = "Wire protocol, cryptography and model catalog shared by the VerbaRelay server and client"
+name = "phonarelay-protocol"
+description = "Wire protocol, cryptography and voice descriptions shared by the PhonaRelay server and client"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,9 +11,11 @@ base64.workspace = true
 chacha20poly1305.workspace = true
 hkdf.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 x25519-dalek.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

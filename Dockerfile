@@ -1,14 +1,14 @@
 # syntax=docker/dockerfile:1
-# VerbaRelay server image. The client is not containerised; it needs direct GPU access.
+# PhonaRelay server image. The client is not containerised; it needs direct access to the hardware.
 #
-#   docker build -t verbarelay-server .
+#   docker build -t phonarelay-server .
 #   cp config/server.example.toml config/server.toml   # then edit it
-#   docker run -d -p 8443:8443 -v ./config:/etc/verbarelay:ro -v verbarelay-data:/var/lib/verbarelay verbarelay-server
+#   docker run -d -p 8444:8444 -v ./config:/etc/phonarelay:ro -v phonarelay-data:/var/lib/phonarelay phonarelay-server
 
 FROM rust:1.100-slim-trixie AS build
-# CMake and make build the bundled libopus.
+# CMake, make and the C++ compiler build the bundled libopus, LAME and AWS-LC.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends cmake make \
+    && apt-get install -y --no-install-recommends cmake g++ make \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 # Cargo needs every workspace member's manifest, so the whole workspace is copied
@@ -16,21 +16,21 @@ WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p verbarelay-server \
-    && cp target/release/verbarelay-server /usr/local/bin/
+    cargo build --release --locked -p phonarelay-server \
+    && cp target/release/phonarelay-server /usr/local/bin/
 
 FROM debian:trixie-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd --system --gid 10001 verbarelay \
-    && useradd --system --uid 10001 --gid verbarelay --home-dir /var/lib/verbarelay --shell /usr/sbin/nologin verbarelay \
-    && install -d -o verbarelay -g verbarelay -m 750 /var/lib/verbarelay /etc/verbarelay
-COPY --from=build /usr/local/bin/verbarelay-server /usr/local/bin/verbarelay-server
+    && groupadd --system --gid 10001 phonarelay \
+    && useradd --system --uid 10001 --gid phonarelay --home-dir /var/lib/phonarelay --shell /usr/sbin/nologin phonarelay \
+    && install -d -o phonarelay -g phonarelay -m 750 /var/lib/phonarelay /etc/phonarelay
+COPY --from=build /usr/local/bin/phonarelay-server /usr/local/bin/phonarelay-server
 
-ENV VERBARELAY_CONFIG=/etc/verbarelay/server.toml
-USER verbarelay
-VOLUME ["/var/lib/verbarelay"]
-EXPOSE 8443
-ENTRYPOINT ["verbarelay-server"]
+ENV PHONARELAY_CONFIG=/etc/phonarelay/server.toml
+USER phonarelay
+VOLUME ["/var/lib/phonarelay"]
+EXPOSE 8444
+ENTRYPOINT ["phonarelay-server"]
 CMD ["serve"]

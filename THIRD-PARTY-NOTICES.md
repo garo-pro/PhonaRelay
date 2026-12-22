@@ -1,16 +1,36 @@
 # Third-party notices
 
-VerbaRelay itself is licensed under the MIT license (see `LICENSE`). Release archives contain the following third-party components.
+The source code of PhonaRelay is licensed under the MIT license (see `LICENSE`).
 
-## whisper.cpp and ggml
+**The client packages as a whole are distributed under the GNU General Public License, version 3**, because they contain Piper and espeak-ng, which are licensed under it. The license text is in `licenses/GPL-3.0.txt` of every client package. The complete source of a package is this repository at the commit the package was built from, together with the Piper and espeak-ng versions named in `engine/CMakeLists.txt`. The server contains neither of them.
 
-Copyright (c) 2023-2026 The ggml authors. MIT license. https://github.com/ggml-org/whisper.cpp
+## Piper (libpiper, client)
+
+Copyright (c) the Piper contributors and the Open Home Foundation. GPL-3.0. https://github.com/OHF-Voice/piper1-gpl
+
+`engine/cmake/patch_piper.cmake` lists the changes made to it.
+
+## espeak-ng (client, statically linked, with its pronunciation data)
+
+Copyright (c) 1995-2014 Jonathan Duddington, (c) 2015-2026 Reece H. Dunn and contributors. GPL-3.0 or later. https://github.com/espeak-ng/espeak-ng
+
+## ONNX Runtime (client)
+
+Copyright (c) Microsoft Corporation. MIT license. https://github.com/microsoft/onnxruntime
+
+Its license and the notices of its own components are in `licenses/onnxruntime-LICENSE.txt` and `licenses/onnxruntime-ThirdPartyNotices.txt`. DirectML itself is part of Windows and not included.
+
+## LAME (statically linked into the server)
+
+Copyright (c) 1999-2026 The LAME Project. LGPL-2.0 or later. https://lame.sourceforge.io
+
+Used through mp3lame-encoder and mp3lame-sys (LGPL-3.0), https://github.com/DoumanAsh/mp3lame-sys. To use a changed version, point Cargo at it with a `[patch.crates-io]` entry and rebuild the server.
 
 ## libopus (statically linked into the server)
 
 Copyright (c) 2001-2023 Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell, Mark Borgerding, Erik de Castro Lopo, Mozilla, Amazon. BSD 3-clause license. https://opus-codec.org/license/
 
-symphonia-adapter-libopus: MIT or Apache-2.0. opusic-sys: BSD 3-clause. https://github.com/aschey/symphonia-adapters
+opusic-sys: BSD 3-clause. https://github.com/DoumanAsh/opusic-sys
 
 ## wxWidgets (statically linked into the client through wxDragon)
 
@@ -18,26 +38,20 @@ wxWindows Library Licence, Version 3.1 (LGPL with an exception that permits dist
 
 wxDragon: MIT or Apache-2.0. https://github.com/AllenDang/wxDragon
 
-## NVIDIA CUDA runtime and cuBLAS (CUDA package only)
+## Microsoft Visual C++ runtime (Windows client only)
 
-The CUDA package contains `cudart`, `cublas` and `cublasLt`, redistributed under the terms of the NVIDIA CUDA Toolkit End User License Agreement, which lists these files as redistributable. https://docs.nvidia.com/cuda/eula/
+`msvcp140.dll`, `msvcp140_1.dll`, `vcruntime140.dll` and `vcruntime140_1.dll` are distributed under the Microsoft Visual Studio redistribution terms.
 
-## Microsoft Visual C++ runtime (Windows only)
+## Piper voices
 
-`msvcp140.dll`, `vcruntime140.dll` and `vcruntime140_1.dll` are distributed under the Microsoft Visual Studio redistribution terms.
-
-## Benchmark sample
-
-`crates/client/assets/benchmark.wav` is the first two minutes of John F. Kennedy's inaugural address (1961), cut from the original recording published by the John F. Kennedy Presidential Library & Museum (https://archive.org/details/JohnF.KennedyInauguralAddress). The recording is a work of the United States government and in the public domain.
-
-## Whisper models
-
-Models are not bundled; peers download them from https://huggingface.co/ggerganov/whisper.cpp. The Whisper model weights by OpenAI are released under the MIT license.
+Voices are not bundled. The server downloads them from https://huggingface.co/rhasspy/piper-voices. **Every voice has its own license**, depending on the recordings it was trained with; some exclude commercial use. The server keeps the `MODEL_CARD` that names it next to each voice.
 
 ## Rust crates
 
 The client and server are built from many Rust crates under MIT, Apache-2.0 and similar permissive licenses. `cargo tree` lists them; `cargo about` can generate a full report.
 
 ## Design credit
+
+PhonaRelay is derived from VerbaRelay, its counterpart for speech recognition (MIT), https://github.com/garo-pro/VerbaRelay.
 
 The updater design (semantic versions for stable releases, commit hashes for development builds, minisign verification) is inspired by ship-shape by trypsynth (MIT), https://github.com/trypsynth/ship-shape. No code was copied.

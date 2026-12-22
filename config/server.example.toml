@@ -1,50 +1,62 @@
-# VerbaRelay server configuration.
-# Copy this file to /etc/verbarelay/server.toml and adjust it.
+# PhonaRelay server configuration.
+# Copy this file to /etc/phonarelay/server.toml and adjust it.
 
 [server]
 # Address and port to listen on. Peers and API callers connect here.
-bind = "0.0.0.0:8443"
+bind = "0.0.0.0:8444"
 # Database and (by default) log files live here.
-data_dir = "/var/lib/verbarelay"
+data_dir = "/var/lib/phonarelay"
 # Only enable this when the server runs behind a reverse proxy you control;
 # the client address is then taken from the X-Forwarded-For header.
 trust_forwarded_for = false
-# Largest accepted audio upload in MiB.
-max_upload_mb = 512
 
 # Serve HTTPS directly. Remove this section only if a reverse proxy terminates
-# TLS in front of the server. Audio is encrypted per peer in any case.
+# TLS in front of the server. Text and speech are encrypted per peer in any case.
 [tls]
-cert = "/etc/verbarelay/fullchain.pem"
-key = "/etc/verbarelay/privkey.pem"
+cert = "/etc/phonarelay/fullchain.pem"
+key = "/etc/phonarelay/privkey.pem"
 
 [enrollment]
 # Asked for once when a new client is set up. Use at least 12 characters.
-# Better: store only a hash, created with `verbarelay-server hash-password`:
+# Better: store only a hash, created with `phonarelay-server hash-password`:
 # master_password_hash = "$argon2id$v=19$..."
 master_password = "change-this-master-password"
 # A peer that has not connected for this many days loses its token and has to
 # be set up again with the master password.
 peer_token_ttl_days = 14
 
-[models]
-# The server dictates which model peers transcribe with.
-# When false, every peer uses the model from its own configuration file.
-enforce = true
-# Model used for every job unless a request overrides it.
-default = "large-v3-turbo"
-# API requests may pick another model from `allowed`. When false, a requested
-# model is ignored and the response carries a notice explaining why.
+[voices]
+# The server holds all voices. Every peer downloads them from here by itself, right
+# after it was set up and whenever a voice is added, so nobody has to copy files.
+#
+# Add voices while the server runs, either with
+#   phonarelay-server voices available de      (what is there, here for German)
+#   phonarelay-server voices add de_DE-thorsten-high
+# or by copying <name>.onnx and <name>.onnx.json of any Piper voice, also one you
+# trained yourself, into the voice directory.
+#
+# Defaults to <data_dir>/voices.
+# directory = "/var/lib/phonarelay/voices"
+# Voices from the public Piper collection the server downloads itself if missing.
+install = ["en_US-lessac-medium"]
+# Used for requests that name no voice.
+default = "en_US-lessac-medium"
+# Voice all peers are measured with. Defaults to the default voice.
+# benchmark = "en_US-lessac-medium"
+# Requests may choose a voice. When false, a requested voice is ignored and the
+# response carries a notice explaining why.
 allow_request_override = true
-# Models a request may ask for. Peers download a model the first time it is needed.
-allowed = ["large-v3-turbo", "large-v3", "medium", "small", "base", "tiny"]
 
-# Models outside the built-in catalog can be added like this:
-# [[models.custom]]
-# name = "my-finetune"
-# url = "https://example.com/ggml-my-finetune.bin"
-# sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
-# size = 1234567890
+# Other names for voices. OpenAI's voice names (alloy, nova, ...) stand for the
+# default voice unless they are listed here.
+[voices.aliases]
+alloy = "en_US-lessac-medium"
+
+[speech]
+# Longest text of a request in characters. 100000 are about two hours of speech.
+max_text_chars = 100000
+# Pause between sentences in milliseconds, unless a request sets its own.
+sentence_silence_ms = 200
 
 [api]
 # Let API requests pick (`peer`, `peer_mode`) or avoid (`exclude_peer`) specific
@@ -53,9 +65,9 @@ allowed = ["large-v3-turbo", "large-v3", "medium", "small", "base", "tiny"]
 allow_peer_selection = false
 
 [openai]
-# Also serve OpenAI compatible endpoints (POST /v1/audio/transcriptions,
-# POST /v1/audio/translations, GET /v1/models) so OpenAI SDKs and tools can use
-# this server as their base URL. They use the same API tokens and limits.
+# Also serve OpenAI compatible endpoints (POST /v1/audio/speech, GET /v1/models)
+# so OpenAI SDKs and tools can use this server as their base URL. They use the
+# same API tokens and limits.
 enabled = true
 
 [scheduling]
@@ -65,24 +77,24 @@ offer_timeout_secs = 5
 queue_timeout_secs = 300
 # How often a job is handed to another peer after a peer failed.
 max_attempts = 3
-# A job may take at most (audio length x factor), but at least two minutes.
-job_timeout_factor = 4.0
+# A peer that sends no audio for this many seconds has failed; another one takes over.
+stall_timeout_secs = 60
 
 [splitting]
-# Split long recordings at pauses and transcribe the parts on several idle peers.
+# Split long texts between sentences and let several idle peers speak the parts.
 enabled = true
-# Only recordings at least this long (seconds) are split.
-min_duration_secs = 600
-# No part is shorter than this (seconds).
-min_part_secs = 180
-# Upper limit of parts per recording.
+# Only texts with at least this many characters are split.
+min_chars = 1500
+# No part has fewer characters than this.
+min_part_chars = 500
+# Upper limit of parts per text.
 max_parts = 8
 
 [rate_limit]
 # Sustained requests per minute and API token.
-requests_per_minute = 30
+requests_per_minute = 120
 # Requests an API token may send in a short burst.
-burst = 10
+burst = 30
 # Jobs per API token that may be queued or running at the same time.
 max_active_jobs_per_token = 4
 # Enrollment attempts per minute and client address (protects the master password).
@@ -94,4 +106,4 @@ level = "info"
 # "text" for humans, "json" for log collectors.
 format = "text"
 # Daily rotated log files. Defaults to <data_dir>/logs.
-# dir = "/var/log/verbarelay"
+# dir = "/var/log/phonarelay"

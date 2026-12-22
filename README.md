@@ -1,12 +1,17 @@
-# VerbaRelay
+# PhonaRelay
 
-VerbaRelay turns the computers you already own into one transcription service. A small **server** accepts audio over an authenticated HTTP API and hands every job to the fastest free **peer**: a background client running on a desktop, laptop or home server, transcribing with [Whisper](https://github.com/openai/whisper) through [whisper.cpp](https://github.com/ggml-org/whisper.cpp) on an NVIDIA GPU (CUDA), any other GPU (Vulkan) or the CPU.
+PhonaRelay turns the computers you already own into one text-to-speech service. A small **server** accepts text over an authenticated HTTP API and hands every job to the fastest free **peer**: a background client running on a desktop, laptop or home server, speaking with [Piper](https://github.com/OHF-Voice/piper1-gpl) on the CPU or, on Windows, on any graphics card (DirectML).
 
-Audio is encrypted for exactly one peer, never written to disk on either side, and only that peer can decrypt it.
+The server holds the voices. Every peer downloads them by itself as soon as it is registered, and again whenever you add one, so nobody copies files around.
+
+Text and speech are encrypted for exactly one peer and never written to disk on either side.
+
+It is the counterpart of [VerbaRelay](https://github.com/garo-pro/VerbaRelay), which does the same for speech recognition. Both can run on the same machines.
 
 * [How it works](#how-it-works)
 * [Security](#security)
 * [Server setup](#server-setup)
+* [Voices](#voices)
 * [Client setup](#client-setup)
 * [API](#api)
 * [Configuration reference](#configuration-reference)
@@ -18,106 +23,130 @@ Audio is encrypted for exactly one peer, never written to disk on either side, a
 
 ## How it works
 
-1. **Enrollment.** On its first start a client asks for the server address, the server's master password and the compute backend. It creates an X25519 key pair, sends the public key and receives a personal token. The master password is used only for this step; every device has its own token.
-2. **Scoring.** The client tells the server which hardware it has (for example "NVIDIA GeForce RTX 4070 via CUDA" or "AMD Ryzen 7 9700X via CPU") and transcribes a bundled speech sample with the server's model. The measured speed, in multiples of real time, becomes its **transcription score**. The score is refined with every real job (moving average).
-3. **Dispatching.** For each request the server picks the free peer with the highest score, asks it whether it is available ("offer"), and only after the peer accepts streams the encrypted audio to it. A peer works on one job at a time; while it is busy, the next best peer is asked.
-4. **Results.** The peer sends each finished segment back immediately (live streaming to the caller is optional) and the full result at the end. If a peer declines, times out or disconnects, the job moves to the next peer.
-5. **Long recordings** (10 minutes or more by default) are cut at pauses and transcribed in parallel on several idle peers, then put back together with correct timestamps.
+1. **Enrollment.** On its first start a client asks for the server address and the server's master password. It creates an X25519 key pair, sends the public key and receives a personal token. The master password is used only for this step; every device has its own token.
+2. **Voices.** The client compares its voices with the server's, downloads what is missing (checked with SHA-256) and deletes what the server no longer has.
+3. **Scoring.** The client measures how fast it speaks a fixed text with the server's benchmark voice, on the CPU and on the graphics card, and keeps the faster one. The speed, in multiples of real time, becomes its **speech score**. The score is refined with every real job (moving average).
+4. **Dispatching.** For each request the server picks the free peer with the highest score that has the voice, asks it whether it is available ("offer"), and only after the peer accepts sends the encrypted text to it. A peer works on one job at a time; while it is busy, the next best peer is asked.
+5. **Results.** The peer sends each finished sentence back immediately, so the caller can already listen (`stream`). If a peer declines, gets stuck or disconnects, the job moves to the next peer.
+6. **Long texts** (1500 characters or more by default) are cut between sentences and spoken in parallel on several idle peers, then put back together in order.
 
-One client executable supports CUDA, Vulkan and the CPU. The compute backends are separate native modules that are loaded at runtime; missing modules are skipped instead of crashing the client. The CUDA runtime is several hundred MB, so it is a separate download that the setup offers only on NVIDIA systems. All native code runs in a separate worker process, so even a crashing GPU driver cannot take the client down; after repeated GPU failures the client falls back to the CPU on its own.
+All native code runs in a separate worker process, so even a crashing graphics driver cannot take the client down; after repeated failures of the graphics card the client falls back to the CPU on its own.
+
+There is no CUDA package: Piper's voices are so small that a current CPU (about 45 to 60 times real time with a "medium" voice) keeps up with an RTX 4070, and the CUDA libraries would add 1.6 GB. The graphics card pays off for "high" voices, where DirectML is about as fast as CUDA.
 
 ## Security
 
 | Layer | Protection |
 |---|---|
 | Transport | TLS 1.3/1.2 (rustls) between all parties. Plain HTTP only with explicit opt-in for testing. |
-| Audio | Per job: ephemeral X25519 key exchange with the selected peer, HKDF-SHA256, ChaCha20-Poly1305. Job id, chunk number and end marker are authenticated, so chunks cannot be replayed, reordered or truncated. Only the selected peer can decrypt. |
-| Results | Encrypted the same way with a separate key from the peer back to the server. |
-| At rest | Audio is decoded and held in memory only, never written to disk, and wiped after use. Transcripts are not stored on the server. |
+| Text | Per job: ephemeral X25519 key exchange with the selected peer, HKDF-SHA256, ChaCha20-Poly1305. Only the selected peer can decrypt. |
+| Speech | Encrypted the same way with a separate key from the peer back to the server. Job id, chunk number and end marker are authenticated, so chunks cannot be replayed, reordered or left out. |
+| At rest | Text and speech are held in memory only and never written to disk. |
+| Voices | Downloaded only with a peer token, over TLS, and checked against the SHA-256 the server names before use. |
 | Peers | Personal tokens, stored on the server only as SHA-256 hashes. Tokens of peers that have not connected for 14 days are removed automatically. Peers can be revoked at any time. |
 | API callers | Separate API tokens (hashed), optional expiry, per-token rate limits and a limit of concurrent jobs. |
 | Master password | Can be stored as an Argon2id hash; enrollment attempts are rate-limited per address. |
-| Updates | Every update and the CUDA package is verified with a minisign 2 (SLH-DSA) signature before use. |
-| Logs | Tokens are redacted; audio and transcript text are never logged. |
+| Updates | Every update is verified with a minisign 2 (SLH-DSA) signature before use. |
+| Logs | Tokens are redacted; texts are never logged. |
 
-Note: the server necessarily sees the audio it receives from API callers. It keeps it in memory only as long as a job runs.
+Note: the server necessarily sees the texts it receives from API callers and the speech it returns. It keeps them in memory only as long as a job runs (an hour longer for [kept jobs](#jobs-that-outlive-the-connection)).
 
 ## Server setup
 
 The server runs on Linux.
 
 ```sh
-# 1. Install the binary (from a release archive or `cargo build --release -p verbarelay-server`)
-sudo install -m 755 verbarelay-server /usr/local/bin/
-sudo useradd --system --home /var/lib/verbarelay --shell /usr/sbin/nologin verbarelay
+# 1. Install the binary (from a release archive or `cargo build --release -p phonarelay-server`)
+sudo install -m 755 phonarelay-server /usr/local/bin/
+sudo useradd --system --home /var/lib/phonarelay --shell /usr/sbin/nologin phonarelay
 
 # 2. Configuration
-sudo verbarelay-server --config /etc/verbarelay/server.toml init-config
-sudo verbarelay-server hash-password      # put the output into master_password_hash
-sudoedit /etc/verbarelay/server.toml      # TLS certificate, model, limits
-sudo verbarelay-server --config /etc/verbarelay/server.toml check-config
+sudo phonarelay-server --config /etc/phonarelay/server.toml init-config
+sudo phonarelay-server hash-password      # put the output into master_password_hash
+sudoedit /etc/phonarelay/server.toml      # TLS certificate, voices, limits
+sudo phonarelay-server --config /etc/phonarelay/server.toml check-config
 
 # 3. Service
-sudo cp verbarelay-server.service /etc/systemd/system/
+sudo cp phonarelay-server.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now verbarelay-server
+sudo systemctl enable --now phonarelay-server
 
-# 4. A token for whoever submits audio
-sudo -u verbarelay verbarelay-server --config /etc/verbarelay/server.toml tokens create my-app
+# 4. A token for whoever submits text
+sudo -u phonarelay phonarelay-server --config /etc/phonarelay/server.toml tokens create my-app
 ```
 
 TLS: either point `[tls]` at a certificate (for example from Let's Encrypt) or remove the section and run the server behind a reverse proxy that terminates TLS (Caddy, nginx). Behind a proxy, set `trust_forwarded_for = true` so rate limits see real client addresses, and make sure the proxy forwards WebSocket upgrades for `/api/v1/peers/connect`.
 
 ### Docker
 
-The repository contains a `Dockerfile` for the server and an example `compose.yaml`. The configuration directory is mounted read-only at `/etc/verbarelay`, the database lives in a volume at `/var/lib/verbarelay`.
+The repository contains a `Dockerfile` for the server and an example `compose.yaml`. The configuration directory is mounted read-only at `/etc/phonarelay`, database and voices live in a volume at `/var/lib/phonarelay`.
 
 ```sh
 cp config/server.example.toml config/server.toml
 $EDITOR config/server.toml   # master password; TLS files in ./config or no [tls] behind a proxy
 docker compose up -d
-docker compose exec server verbarelay-server tokens create my-app
+docker compose exec server phonarelay-server tokens create my-app
 ```
 
-The container runs as uid 10001, so the files in `./config` must be readable by it. Logs go to stdout (`docker compose logs`) and to `/var/lib/verbarelay/logs`.
+The container runs as uid 10001, so the files in `./config` must be readable by it. Logs go to stdout (`docker compose logs`) and to `/var/lib/phonarelay/logs`.
+
+## Voices
+
+The server starts with `en_US-lessac-medium`, which it downloads by itself. More come from the public [Piper collection](https://huggingface.co/rhasspy/piper-voices) ([listen to them](https://rhasspy.github.io/piper-samples/)):
+
+```sh
+phonarelay-server voices available de          # by language code, name or language
+phonarelay-server voices add de_DE-thorsten-high
+phonarelay-server voices list
+phonarelay-server voices remove de_DE-thorsten-high
+```
+
+(With the service from above: `sudo -u phonarelay phonarelay-server --config /etc/phonarelay/server.toml voices ...`; with Docker: `docker compose exec server phonarelay-server voices ...`.)
+
+Your own voices work too: copy `<name>.onnx` and `<name>.onnx.json` into the voice directory (`<data_dir>/voices` unless configured otherwise). No restart is needed; the server notices changes within ten seconds and tells every connected peer.
+
+* `[voices] install` lists voices the server downloads whenever they are missing, `default` is the voice for requests that name none, and `[voices.aliases]` gives voices other names.
+* A job for a new voice waits until a peer has downloaded it.
+* Voices that need another phonemizer than espeak-ng (the Japanese, Chinese pinyin, Hebrew, Thai and Lithuanian ones, eight in all) are not supported and refused with a message.
+* Every voice has its own license, named in the `MODEL_CARD` next to it. Some exclude commercial use.
 
 ## Client setup
 
 ### Windows
 
-1. Extract `verbarelay-client-<version>-windows-x86_64.zip` into a folder you can write to, for example `%LOCALAPPDATA%\Programs\verbarelay`.
-2. Start `verbarelay-client.exe`. The setup window asks for the server address, the master password and the device name, detects the graphics hardware, measures CPU and GPU speed with a small test model, and preselects the recommended backend. Choosing CUDA downloads the CUDA package.
-3. From then on the client runs in the background and starts with Windows. Its tray icon shows whether it is connected or transcribing; its menu opens the settings, checks for updates right away and exits the client. Starting the executable again also opens the settings window.
+1. Extract `phonarelay-client-<version>-windows-x86_64.zip` into a folder you can write to, for example `%LOCALAPPDATA%\Programs\phonarelay`.
+2. Start `phonarelay-client.exe`. The setup window asks for the server address, the master password and the device name. It then downloads the server's benchmark voice, measures the CPU and the graphics card and keeps the faster one, unless you choose one yourself.
+3. From then on the client runs in the background and starts with Windows. Its tray icon shows whether it is connected or speaking; its menu opens the settings, checks for updates right away and exits the client. Starting the executable again also opens the settings window.
 
 The windows use native controls with labelled fields and are fully usable with screen readers such as NVDA.
 
 ### Linux desktop
 
-Same as Windows: extract the archive (for example to `~/.local/share/verbarelay-client`) and run `verbarelay-client`. The client registers itself in `~/.config/autostart`.
+Same as Windows: extract the archive (for example to `~/.local/share/phonarelay-client`) and run `phonarelay-client`. The client registers itself in `~/.config/autostart`.
 
 ### Linux without a desktop
 
 ```sh
-verbarelay-client setup                  # interactive, in the terminal
+phonarelay-client setup                  # interactive, in the terminal
 # or unattended:
-VERBARELAY_MASTER_PASSWORD=... verbarelay-client setup \
-    --server https://transcribe.example.com:8443 --backend cuda --name gpu-box
+PHONARELAY_MASTER_PASSWORD=... phonarelay-client setup \
+    --server https://speech.example.com:8444 --name home-server
 
-# run as a systemd user service (see packaging/systemd/verbarelay-client.service)
-systemctl --user enable --now verbarelay-client
+# run as a systemd user service (see packaging/systemd/phonarelay-client.service)
+systemctl --user enable --now phonarelay-client
 ```
 
 ### Commands
 
 | Command | Purpose |
 |---|---|
-| `verbarelay-client` | Run in the background (set up on first start; opens the settings if already running) |
-| `verbarelay-client setup` | Set up this device again |
-| `verbarelay-client settings` | Update interval, development builds and tones |
-| `verbarelay-client status` | Status of the running client |
-| `verbarelay-client reload` | Reload the configuration file |
-| `verbarelay-client benchmark` | Measure the transcription score |
-| `verbarelay-client autostart enable/disable` | Start with the session or not |
+| `phonarelay-client` | Run in the background (set up on first start; opens the settings if already running) |
+| `phonarelay-client setup` | Set up this device again |
+| `phonarelay-client settings` | Update interval, development builds and tones |
+| `phonarelay-client status` | Status of the running client |
+| `phonarelay-client reload` | Reload the configuration file |
+| `phonarelay-client benchmark` | Measure the speech score |
+| `phonarelay-client autostart enable/disable` | Start with the session or not |
 
 Add `--headless` to any command to stay in the terminal.
 
@@ -125,92 +154,86 @@ Add `--headless` to any command to stay in the terminal.
 
 All calls need `Authorization: Bearer <api token>`.
 
-### `POST /api/v1/transcriptions`
+### `POST /api/v1/speech`
 
-`multipart/form-data` fields:
+JSON fields:
 
 | Field | Default | Meaning |
 |---|---|---|
-| `file` | required | Audio in any common format (WAV, FLAC, MP3, M4A/AAC, Ogg Vorbis, Ogg/WebM Opus, ...) |
-| `language` | `auto` | Language code such as `de` or `en` |
-| `translate` | `false` | Translate into English |
-| `model` | server default | Another allowed model; see the model policy below |
-| `format` | `json` | `json`, `text`, `srt` or `vtt` |
-| `stream` | `false` | Server-Sent Events with live segments |
-| `split` | `true` | Allow splitting long recordings across peers |
-| `peer` | any | Peer id or name (comma separated or repeated for several) that must handle the request; needs `allow_peer_selection`. Use the id for a name that contains a comma |
+| `text` | required | What to say. A blank line starts a new paragraph |
+| `voice` | server default | A voice from `GET /api/v1/voices` |
+| `speaker` | the first | Name or number of a speaker, for voices with several |
+| `speed` | `1` | 0.25 to 4 |
+| `sentence_silence_ms` | `200` | Pause between sentences |
+| `noise_scale`, `noise_w_scale` | from the voice | Variation of the sound and of the rhythm, 0 to 2 |
+| `format` | `wav` | `wav`, `mp3`, `opus` (in Ogg), `flac` or `pcm` (16-bit little-endian mono at the voice's sample rate) |
+| `stream` | `false` | Send the audio while it is produced (FLAC arrives at the end) |
+| `split` | `true` | Allow splitting long texts across peers |
+| `peer` | any | Peer id or name, or a list of them, that must handle the request; needs `allow_peer_selection` |
 | `peer_mode` | `require` | With `peer`: `require` fails the request if the peer cannot take it, `prefer` falls back to normal scoring |
-| `exclude_peer` | none | Peer id or name that must never handle the request (repeat the field for several) |
+| `exclude_peer` | none | Peer id or name, or a list of them, that must never handle the request |
 
 ```sh
-curl -H "Authorization: Bearer $TOKEN" \
-     -F file=@meeting.m4a -F language=de -F format=srt \
-     https://transcribe.example.com:8443/api/v1/transcriptions
+curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+     -d '{"text": "Good morning.", "format": "mp3"}' -o morning.mp3 \
+     https://speech.example.com:8444/api/v1/speech
+
+# Listen while it is spoken
+curl -sN -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+     -d '{"text": "...", "format": "mp3", "stream": true}' \
+     https://speech.example.com:8444/api/v1/speech | ffplay -nodisp -autoexit -
 ```
 
-JSON response:
+The answer is the audio. Headers describe it: `X-PhonaRelay-Voice`, `X-PhonaRelay-Job`, `X-PhonaRelay-Duration-Ms` (not when streaming) and `X-PhonaRelay-Notice` for anything in the request that was not used. If a streamed job fails before its first audio, the answer is a normal error; afterwards the connection is cut.
 
-```json
-{
-  "id": "4097b752-a71c-4511-a5b6-d07cda889ded",
-  "text": "And so, my fellow Americans, ask not what your country can do for you ...",
-  "language": "en",
-  "model": "large-v3-turbo",
-  "duration_ms": 11000,
-  "words": 22,
-  "parts": 1,
-  "segments": [{ "start_ms": 0, "end_ms": 10560, "text": " And so, my fellow Americans, ..." }],
-  "notices": []
-}
-```
+**Voice policy.** With `[voices] allow_request_override = false` a requested voice is ignored and a notice says so.
 
-With `stream=true` the response is an event stream: `queued`, `notice`, `assigned` (which peer took which part), `segment` (live text with timestamps), and finally `done` (the JSON above) or `error`. Segments of split recordings can arrive out of order across parts; `done` is always in order.
+**Peer selection.** Ids and names come from `GET /api/v1/status`. With `[api] allow_peer_selection = true` a request can pin itself to a peer (`"peer": "my-desktop"`), prefer one (`"peer_mode": "prefer"`) or avoid one (`"exclude_peer": "shared-cpu"`). A required peer that is offline makes the job wait up to `queue_timeout_secs` and then fail with status 502; one that declines or fails the job makes it fail right away. Split texts obey the same restriction. The option defaults to `false`; then the fields are ignored with a notice.
 
-**Model policy.** `[models] enforce = true` makes every peer use the server's model. With `allow_request_override = true` a request may pick another model from `allowed`; peers download it on first use. With `allow_request_override = false` the requested model is ignored and the response says so in `notices` (JSON and stream) or in the `X-VerbaRelay-Notice` header (text, SRT, VTT).
+Errors are JSON (`{"error": "..."}`) with status 400 or 422 (bad input), 401 (token), 413 (text too long), 429 (rate limit; see `Retry-After`), 502 (no peer could finish the job) or 503 (the server has no voice yet).
 
-**Peer selection.** Ids and names come from `GET /api/v1/status`. With `[api] allow_peer_selection = true` a request can pin itself to a peer (`peer=my-desktop`), prefer one (`peer_mode=prefer`) or avoid one (`exclude_peer=shared-cpu`). A required peer that is offline makes the job wait up to `queue_timeout_secs` and then fail with status 502; one that declines or fails the job makes it fail right away. Split recordings obey the same restriction. The option defaults to `false`; then the fields are ignored and the response says so in `notices`.
+### `GET /api/v1/voices`
 
-Errors are JSON (`{"error": "..."}`) with status 400 (bad input), 401 (token), 429 (rate limit; see `Retry-After`) or 502 (no peer could finish the job).
+The server's voices with language, quality, sample rate and speakers, and which one is the default.
 
-**Jobs that outlive the connection.** Normally a job stops when the caller disconnects. Send a `VerbaRelay-Job-Id` header with a UUID of your choosing and the job is kept instead: it runs to the end without anyone listening, and its result stays available for an hour after it ends. This is for phones, which hand the upload to their background transfer service and may lock the screen or leave the app before the transcript is done. Without `stream=true` the upload is answered right away with status 202 and the job's state; with `stream=true` it gets the event stream as usual. Sending the same id again (a retried upload) never starts a second job; another token can't use the id (409).
+### Jobs that outlive the connection
 
-### `GET /api/v1/transcriptions/{id}`
+Normally a job stops when the caller disconnects. Send a `PhonaRelay-Job-Id` header with a UUID of your choosing and the job is kept instead: the request is answered right away with status 202, the job runs to the end without anyone listening, and its audio stays available for an hour after it ends (`stream` has no effect). This is for phones, which may lock the screen or leave the app before a long text is done. Sending the same id again (a retried request) never starts a second job; another token can't use the id (409). When more than 1 GB of finished audio is waiting, the oldest is dropped early.
 
-The state of a kept job: `{"id": ..., "status": "queued" | "running" | "done" | "failed"}`, plus `transcript` (the JSON above) when done or `error` when failed. 404 for an unknown id.
+| Endpoint | Answer |
+|---|---|
+| `GET /api/v1/speech/{id}` | `{"id": ..., "status": "queued" \| "running" \| "done" \| "failed"}`, plus `speech` (duration, voice, size) when done or `error` when failed. 404 for an unknown id |
+| `GET /api/v1/speech/{id}/audio` | The audio in the requested format; 409 while it is not done |
+| `GET /api/v1/speech/{id}/events` | Progress as Server-Sent Events from the beginning, then live: `queued`, `notice`, `assigned` (which peer took which part), `part_done`, and finally `done` or `error` |
+| `DELETE /api/v1/speech/{id}` | Stops the job (204), since disconnecting doesn't. A job that has already ended answers 200 with its state |
 
-With `?wait=true` the answer comes once the job has ended. Until then the server sends a space every 15 seconds (white space before JSON is allowed), so proxies and background transfer services keep the connection open. It also waits for a job whose upload hasn't arrived yet, at most an hour, and then answers `"status": "unknown"`. A phone can therefore start the upload and the wait at the same time.
-
-### `DELETE /api/v1/transcriptions/{id}`
-
-Stops a kept job (204), since disconnecting doesn't. A job that has already ended answers 200 with its state.
-
-### `GET /api/v1/transcriptions/{id}/events`
-
-The event stream of a kept job, as with `stream=true`: everything from the beginning, then live, until `done` or `error`. Also waits for the upload to arrive. Disconnecting stops nothing.
+With `?wait=true` the first two answer once the job has ended. They also wait for a job whose request hasn't arrived yet, at most an hour, so a phone can start both at the same time. While waiting, `GET /api/v1/speech/{id}` sends a space every 15 seconds (white space before JSON is allowed) to keep the connection open.
 
 ### OpenAI compatible endpoints
 
-With `[openai] enabled = true` (the default) the server also speaks OpenAI's audio API, so OpenAI SDKs and tools that let you set a base URL can use it directly. Set `[openai] enabled = false` to turn these routes off; they then answer 404.
+With `[openai] enabled = true` (the default) the server also speaks OpenAI's speech API, so OpenAI SDKs and tools that let you set a base URL can use it directly. Set `[openai] enabled = false` to turn these routes off; they then answer 404.
 
 | Endpoint | Notes |
 |---|---|
-| `POST /v1/audio/transcriptions` | `file`, `model`, `language`, `response_format` (`json`, `verbose_json`, `text`, `srt`, `vtt`), `stream` |
-| `POST /v1/audio/translations` | Same, translates into English; the source language is detected |
-| `GET /v1/models` | `whisper-1` plus the models in `[models] allowed` |
+| `POST /v1/audio/speech` | `input`, `voice`, `response_format` (`mp3`, `opus`, `flac`, `wav`, `pcm` at 24 kHz; not `aac`), `speed`, `stream_format` (`audio`, `sse`) |
+| `GET /v1/models` | OpenAI's model names; all of them mean Piper |
+| `GET /v1/audio/voices` | The server's voices, for tools that ask for them |
 
-They use the same API tokens, rate limits, model policy and peers as `/api/v1`. OpenAI model names (`whisper-1`, `gpt-4o-transcribe`, ...) mean the server's default model; any other name is handled like `model` above. `prompt`, `temperature`, `timestamp_granularities[]` and similar tuning fields are accepted and ignored, and peer selection is not available here. `stream=true` sends `transcript.text.delta` events and a final `transcript.text.done`; streamed recordings are not split across peers so the text arrives in order. Errors use OpenAI's shape (`{"error": {"message": ..., "type": ..., "code": ...}}`) and notices arrive in `X-VerbaRelay-Notice` headers.
+They use the same API tokens, rate limits, voice policy and peers as `/api/v1`. OpenAI's voice names (`alloy`, `nova`, ...) mean the server's default voice unless `[voices.aliases]` maps them; any other name must be one of the server's voices. `instructions` is accepted and ignored. Errors use OpenAI's shape (`{"error": {"message": ..., "type": ..., "code": ...}}`).
 
 ```python
 from openai import OpenAI
 
-client = OpenAI(base_url="https://transcribe.example.com:8443/v1", api_key=TOKEN)
-with open("meeting.m4a", "rb") as f:
-    print(client.audio.transcriptions.create(model="whisper-1", file=f).text)
+client = OpenAI(base_url="https://speech.example.com:8444/v1", api_key=TOKEN)
+with client.audio.speech.with_streaming_response.create(
+    model="tts-1", voice="de_DE-thorsten-high", input="Guten Morgen."
+) as response:
+    response.stream_to_file("morning.mp3")
 ```
 
 ### `GET /api/v1/status`
 
-Connected peers with backend, score and state, plus the model policy.
+Connected peers with backend, score, voices and state, plus the voice policy.
 
 ### `GET /api/v1/health`
 
@@ -219,48 +242,48 @@ Unauthenticated liveness probe.
 ## Configuration reference
 
 * Server: [`config/server.example.toml`](config/server.example.toml), every option commented.
-* Client: [`config/client.example.toml`](config/client.example.toml). The only user settings are the update interval, whether to install development builds, and the notification tones (on or off, and separately for transcription jobs); everything else is written by the setup.
+* Client: [`config/client.example.toml`](config/client.example.toml). The only user settings are the update interval, whether to install development builds, and the notification tones (on or off, and separately for speech jobs); everything else is written by the setup.
 
 ## Statistics and logs
 
 ```sh
-verbarelay-server stats --days 7        # add --json for machine-readable output
-verbarelay-server peers list
-verbarelay-server peers revoke <id>
-verbarelay-server tokens list
+phonarelay-server stats --days 7        # add --json for machine-readable output
+phonarelay-server peers list
+phonarelay-server peers revoke <id>
+phonarelay-server tokens list
 ```
 
-Statistics include jobs, failures, rejected model overrides, transcribed audio minutes and words (total, per job, per audio minute), waiting time for a free peer, offer response times, transfer times, processing times, time to the first segment, speed relative to real time, and per peer: device, score, online time in percent, finished and failed parts.
+Statistics include jobs, failures, rejected voice overrides, minutes of speech and characters (total and per job), waiting time for a free peer, offer response times, processing times, time to the first audio, speed relative to real time, and per peer: device, score, online time in percent, finished and failed parts.
 
-Logs are rotated daily: the server writes to `<data_dir>/logs` (or `[logging] dir`) and to stdout, in text or JSON. Clients log to `%LOCALAPPDATA%\verbarelay\data\logs` on Windows and `~/.local/share/verbarelay/logs` on Linux.
+Logs are rotated daily: the server writes to `<data_dir>/logs` (or `[logging] dir`) and to stdout, in text or JSON. Clients log to `%LOCALAPPDATA%\phonarelay\data\logs` on Windows and `~/.local/share/phonarelay/logs` on Linux.
 
 ## Updates
 
-The client updates itself without any user interaction: it checks GitHub releases on the configured interval, downloads in the background without a progress bar, verifies the minisign 2 signature, waits until no job is running, swaps the files and restarts. Stable builds follow version tags; with "development builds" enabled the client follows the rolling `dev` release instead. If the CUDA package is installed, it is updated together with the client.
+The client updates itself without any user interaction: it checks GitHub releases on the configured interval, downloads in the background without a progress bar, verifies the minisign 2 signature, waits until no job is running, swaps the files and restarts. Stable builds follow version tags; with "development builds" enabled the client follows the rolling `dev` release instead. The native engine is only downloaded when it changed.
 
 ## Building from source
 
-Requirements: Rust (stable), CMake 3.28+, a C/C++ compiler. Optional: Vulkan SDK, CUDA Toolkit 12. On Linux the GUI needs `libgtk-3-dev`.
+Requirements: Rust (stable), CMake 3.28+, a C/C++ compiler. The engine build downloads Piper, espeak-ng and onnxruntime at pinned versions. On Linux the GUI needs `libgtk-3-dev`.
 
 ```sh
-# Native engine (whisper.cpp with runtime-loadable backends)
-cmake -S engine -B build/engine -DCMAKE_BUILD_TYPE=Release -DVR_VULKAN=ON -DVR_CUDA=ON
-cmake --build build/engine --parallel
-cmake --install build/engine --prefix dist/engine
+# Native engine (Piper)
+cmake -S engine -B build/engine -DCMAKE_BUILD_TYPE=Release
+cmake --build build/engine --config Release --parallel
+cmake --install build/engine --config Release --prefix dist/engine
 
 # Rust
-cargo build --release -p verbarelay-server
-cargo build --release -p verbarelay-client                       # with setup and settings windows
-cargo build --release -p verbarelay-client --no-default-features # terminal only
+cargo build --release -p phonarelay-server
+cargo build --release -p phonarelay-client                       # with setup and settings windows
+cargo build --release -p phonarelay-client --no-default-features # terminal only
 
 # The client loads the engine from its own directory:
-cp dist/engine/lib/* target/release/        # Linux
-copy dist\engine\bin\*.dll target\release\  # Windows
+cp -r dist/engine/lib/* target/release/                     # Linux
+Copy-Item -Recurse dist\engine\bin\* target\release\        # Windows (PowerShell)
 ```
 
 Tests: `cargo test --workspace --no-default-features`.
 
-Local builds have automatic updates disabled; they are enabled by setting `VERBARELAY_UPDATE_REPO` and `VERBARELAY_UPDATE_PUBKEY` at build time, as the release workflow does.
+Local builds have automatic updates disabled; they are enabled by setting `PHONARELAY_UPDATE_REPO` and `PHONARELAY_UPDATE_PUBKEY` at build time, as the release workflow does.
 
 ## Releasing
 
@@ -273,22 +296,21 @@ Every push to `main` publishes a development build. Release assets:
 
 | Asset | Contents |
 |---|---|
-| `verbarelay-client-<v>-windows-x86_64.zip` | Client, engine, CPU and Vulkan backends |
-| `verbarelay-client-<v>-linux-x86_64.zip` | Same for Linux |
-| `verbarelay-client-<v>-linux-aarch64.zip` | Same for Linux on ARM (CPU and Vulkan, no CUDA) |
-| `verbarelay-client-<v>-macos-arm64.zip` | Client, engine, Metal and CPU backends for Apple Silicon |
-| `verbarelay-cuda-<v>-<os>-x86_64.zip` | CUDA backend with CUDA runtime and cuBLAS |
-| `verbarelay-server-<v>-linux-x86_64.tar.gz` | Server, example configuration, systemd unit |
+| `phonarelay-client-<v>-windows-x86_64.zip` | Client and engine (CPU and DirectML) |
+| `phonarelay-client-<v>-linux-x86_64.zip`, `...-linux-aarch64.zip` | Client and engine (CPU) |
+| `phonarelay-client-<v>-macos-arm64.zip` | Client and engine (CPU) for Apple Silicon |
+| `phonarelay-app-<v>-<platform>.zip`, `phonarelay-manifest-<v>-<platform>.json` | Client without the engine, and file hashes, for the updater |
+| `phonarelay-server-<v>-linux-x86_64.tar.gz` | Server, example configuration, systemd unit |
 | `*.minisig2` | minisign 2 (SLH-DSA) signatures |
 | `*.minisig` | Ed25519 signatures, while the legacy key is configured |
 
 ## Repository layout
 
 ```
-crates/protocol   messages, per-job encryption, audio frames, model catalog
-crates/server     API, peer WebSocket, scheduler, SQLite, statistics, admin commands
+crates/protocol   messages, per-job encryption, audio frames, voices
+crates/server     API, peer WebSocket, scheduler, voice library, audio encoders, SQLite, statistics, admin commands
 crates/client     background agent, worker process, setup and settings windows, updater
-engine/           C ABI over whisper.cpp, built with runtime-loadable ggml backends
+engine/           C ABI over Piper, built with espeak-ng and onnxruntime
 config/           commented example configurations
 packaging/        systemd units
 scripts/          release packaging
@@ -298,4 +320,4 @@ Dockerfile        server container image (compose.yaml: example deployment)
 
 ## License
 
-MIT, see [LICENSE](LICENSE). Third-party components: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+The source code is MIT, see [LICENSE](LICENSE). The client packages contain Piper and espeak-ng and are therefore distributed as a whole under the **GPL-3.0**. Details and all third-party components: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

@@ -1,6 +1,6 @@
 //! Tray icon of the running client.
 //!
-//! The agent starts it as a separate process (`verbarelay-client tray`), so the
+//! The agent starts it as a separate process (`phonarelay-client tray`), so the
 //! agent itself never runs a GUI loop. The icon talks to the agent over the
 //! local control channel and shows its state in the tooltip. Started by the
 //! agent it exits when its stdin closes, which happens however the agent ends;
@@ -42,7 +42,7 @@ pub fn run(paths: Paths, attached: bool) {
         let (tx, rx) = mpsc::channel::<TrayEvent>();
 
         // Never shown: the parent of message boxes and the owner of the timer.
-        let host = Frame::builder().with_title("VerbaRelay").build();
+        let host = Frame::builder().with_title("PhonaRelay").build();
         let icon = Rc::new(TaskBarIcon::builder().build());
         let bitmap = Rc::new(Bitmap::from_rgba(&icon_rgba(), ICON_SIZE, ICON_SIZE));
         let set_tooltip = {
@@ -54,7 +54,7 @@ pub fn run(paths: Paths, attached: bool) {
                 }
             }
         };
-        set_tooltip("VerbaRelay");
+        set_tooltip("PhonaRelay");
 
         let mut menu = Menu::builder()
             .append_item(ID_SETTINGS, "Settings...", "")
@@ -175,7 +175,7 @@ pub fn run(paths: Paths, attached: bool) {
                         checking.set(false);
                         // No ticks inside the modal loop: quitting would destroy the box's parent.
                         timer_keepalive.stop();
-                        MessageDialog::builder(&host, &answer, "VerbaRelay updates")
+                        MessageDialog::builder(&host, &answer, "PhonaRelay updates")
                             .with_style(MessageDialogStyle::OK | MessageDialogStyle::IconInformation)
                             .build()
                             .show_modal();
@@ -192,11 +192,11 @@ fn tooltip_text(status: &AgentStatus) -> String {
     let state = if !status.connected {
         "not connected"
     } else if status.working {
-        "transcribing"
+        "speaking"
     } else {
         "ready"
     };
-    let mut text = format!("VerbaRelay: {state}");
+    let mut text = format!("PhonaRelay: {state}");
     if status.pending_update.is_some() {
         text.push_str(", update waiting");
     }

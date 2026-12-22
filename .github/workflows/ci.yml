@@ -33,17 +33,17 @@ jobs:
         run: cargo test --workspace --no-default-features
 
   engine:
-    name: Native engine (CPU)
+    name: Native engine
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - name: Build
         run: |
-          cmake -S engine -B build/engine -DCMAKE_BUILD_TYPE=Release -DVR_CPU_ALL_VARIANTS=OFF
-          cmake --build build/engine --parallel
+          cmake -S engine -B build/engine -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/engine --parallel "$(nproc)"
           cmake --install build/engine --prefix dist/engine
       - name: Check exported symbols
-        run: nm -D dist/engine/lib/libvr_engine.so | grep -q vr_engine_transcribe
+        run: nm -D dist/engine/lib/libpr_engine.so | grep -q pr_engine_speak
 
   gui:
     name: Client with GUI (${{ matrix.os }})
@@ -62,7 +62,7 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev
       - name: Check
-        run: cargo check -p verbarelay-client
+        run: cargo check -p phonarelay-client
 
   docker:
     name: Server Docker image
@@ -76,13 +76,13 @@ jobs:
           context: .
           push: false
           load: true
-          tags: verbarelay-server:ci
+          tags: phonarelay-server:ci
           cache-from: type=gha
           # Only main writes the layer cache; pull requests reuse it.
           cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max' || '' }}
       - name: Smoke test
         run: |
-          docker run --rm verbarelay-server:ci --version
+          docker run --rm phonarelay-server:ci --version
           mkdir -p "$RUNNER_TEMP/config"
           python3 - "$RUNNER_TEMP/config/server.toml" <<'PY'
           import re, sys
@@ -91,4 +91,4 @@ jobs:
           open(sys.argv[1], "w").write(text)
           PY
           chmod -R a+rX "$RUNNER_TEMP/config"
-          docker run --rm -v "$RUNNER_TEMP/config:/etc/verbarelay:ro" verbarelay-server:ci check-config
+          docker run --rm -v "$RUNNER_TEMP/config:/etc/phonarelay:ro" phonarelay-server:ci check-config

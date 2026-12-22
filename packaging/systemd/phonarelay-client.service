@@ -1,20 +1,20 @@
 # systemd user unit for headless Linux peers.
 #
 #   mkdir -p ~/.config/systemd/user
-#   cp verbarelay-client.service ~/.config/systemd/user/
+#   cp phonarelay-client.service ~/.config/systemd/user/
 #   systemctl --user daemon-reload
-#   systemctl --user enable --now verbarelay-client
+#   systemctl --user enable --now phonarelay-client
 #   loginctl enable-linger "$USER"   # keep running without a login session
 #
-# Set the client up once before: verbarelay-client setup
+# Set the client up once before: phonarelay-client setup
 
 [Unit]
-Description=VerbaRelay client (background transcription peer)
+Description=PhonaRelay client (background text-to-speech peer)
 After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/share/verbarelay-client/verbarelay-client --headless
+ExecStart=%h/.local/share/phonarelay-client/phonarelay-client --headless
 # The client exits after installing an update; systemd starts the new version.
 Restart=always
 RestartSec=3

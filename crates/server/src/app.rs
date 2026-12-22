@@ -9,14 +9,15 @@ use axum::extract::DefaultBodyLimit;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use phonarelay_protocol::{PEER_CONNECT_PATH, PEER_ENROLL_PATH, PEER_VOICES_PATH};
 use serde_json::json;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
-use verbarelay_protocol::{PEER_CONNECT_PATH, PEER_ENROLL_PATH};
 
 use crate::config::ServerConfig;
 use crate::db::Db;
 use crate::kept::KeptJobs;
+use crate::library::Library;
 use crate::rate_limit::RateLimiter;
 use crate::scheduler::Scheduler;
 use crate::{api, openai, peers};
@@ -26,6 +27,7 @@ pub struct AppState {
     pub config: Arc<ServerConfig>,
     pub db: Arc<Db>,
     pub scheduler: Arc<Scheduler>,
+    pub library: Arc<Library>,
     pub api_limiter: RateLimiter<Uuid>,
     pub enroll_limiter: RateLimiter<IpAddr>,
     pub active_jobs: Mutex<HashMap<Uuid, u32>>,
@@ -36,7 +38,12 @@ pub struct AppState {
 pub type SharedState = Arc<AppState>;
 
 impl AppState {
-    pub fn new(config: Arc<ServerConfig>, db: Arc<Db>, scheduler: Arc<Scheduler>) -> SharedState {
+    pub fn new(
+        config: Arc<ServerConfig>,
+        db: Arc<Db>,
+        scheduler: Arc<Scheduler>,
+        library: Arc<Library>,
+    ) -> SharedState {
         let rl = &config.rate_limit;
         Arc::new(Self {
             api_limiter: RateLimiter::new(rl.requests_per_minute, rl.burst),
@@ -46,6 +53,7 @@ impl AppState {
             config,
             db,
             scheduler,
+            library,
         })
     }
 
@@ -66,28 +74,35 @@ impl AppState {
 
 /// Builds the HTTP router.
 pub fn router(state: SharedState) -> axum::Router {
-    let max_body = usize::try_from(state.config.server.max_upload_mb * 1024 * 1024).unwrap_or(usize::MAX);
+    // JSON may write one character as twelve ("\ud83d\ude00").
+    let max_body = state
+        .config
+        .speech
+        .max_text_chars
+        .saturating_mul(12)
+        .saturating_add(64 * 1024);
     let mut router = axum::Router::new()
         .route("/api/v1/health", get(api::health))
         .route("/api/v1/status", get(api::status))
+        .route("/api/v1/voices", get(api::voices))
         .route(
-            "/api/v1/transcriptions",
-            post(api::transcribe).layer(DefaultBodyLimit::max(max_body)),
+            "/api/v1/speech",
+            post(api::speak).layer(DefaultBodyLimit::max(max_body)),
         )
-        .route("/api/v1/transcriptions/{id}", get(api::job).delete(api::stop_job))
-        .route("/api/v1/transcriptions/{id}/events", get(api::job_events))
+        .route("/api/v1/speech/{id}", get(api::job).delete(api::stop_job))
+        .route("/api/v1/speech/{id}/events", get(api::job_events))
+        .route("/api/v1/speech/{id}/audio", get(api::job_audio))
         .route(PEER_ENROLL_PATH, post(peers::enroll))
+        .route(PEER_VOICES_PATH, get(peers::voices))
+        .route(&format!("{PEER_VOICES_PATH}/{{name}}/{{part}}"), get(peers::voice_file))
         .route(PEER_CONNECT_PATH, get(peers::connect));
     if state.config.openai.enabled {
         router = router
             .route("/v1/models", get(openai::models))
+            .route("/v1/audio/voices", get(openai::voices))
             .route(
-                "/v1/audio/transcriptions",
-                post(openai::transcriptions).layer(DefaultBodyLimit::max(max_body)),
-            )
-            .route(
-                "/v1/audio/translations",
-                post(openai::translations).layer(DefaultBodyLimit::max(max_body)),
+                "/v1/audio/speech",
+                post(openai::speech).layer(DefaultBodyLimit::max(max_body)),
             );
     }
     router.layer(TraceLayer::new_for_http()).with_state(state)

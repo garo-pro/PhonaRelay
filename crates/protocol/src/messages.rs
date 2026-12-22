@@ -4,43 +4,41 @@
 //!
 //! 1. server -> peer: [`ServerMessage::Offer`] ("are you there and free?")
 //! 2. peer -> server: [`PeerMessage::OfferReply`] (accept or decline)
-//! 3. server -> peer: [`ServerMessage::Audio`] followed by binary audio frames
-//! 4. peer -> server: any number of [`PeerMessage::Segment`] (live results)
+//! 3. server -> peer: [`ServerMessage::Text`] (what to say, encrypted)
+//! 4. peer -> server: any number of binary audio frames ([`crate::frames`])
 //! 5. peer -> server: [`PeerMessage::JobFinished`] or [`PeerMessage::JobFailed`]
+//!
+//! The server's list of voices arrives with [`ServerMessage::Welcome`] and again
+//! with [`ServerMessage::Voices`] whenever it changes. Peers download what they
+//! are missing below [`crate::PEER_VOICES_PATH`].
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::models::ModelSpec;
+use crate::voices::VoiceSpec;
 
 /// The compute backend a peer uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Backend {
     Cpu,
-    Vulkan,
-    Cuda,
-    Metal,
+    DirectMl,
 }
 
 impl Backend {
-    pub const ALL: [Backend; 4] = [Backend::Cuda, Backend::Metal, Backend::Vulkan, Backend::Cpu];
+    pub const ALL: [Backend; 2] = [Backend::DirectMl, Backend::Cpu];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Backend::Cpu => "cpu",
-            Backend::Vulkan => "vulkan",
-            Backend::Cuda => "cuda",
-            Backend::Metal => "metal",
+            Backend::DirectMl => "directml",
         }
     }
 
     pub fn display_name(self) -> &'static str {
         match self {
             Backend::Cpu => "CPU",
-            Backend::Vulkan => "Vulkan (GPU)",
-            Backend::Cuda => "CUDA (NVIDIA GPU)",
-            Backend::Metal => "Metal (Apple GPU)",
+            Backend::DirectMl => "DirectML (GPU)",
         }
     }
 }
@@ -57,9 +55,7 @@ impl std::str::FromStr for Backend {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_ascii_lowercase().as_str() {
             "cpu" => Ok(Backend::Cpu),
-            "vulkan" => Ok(Backend::Vulkan),
-            "cuda" => Ok(Backend::Cuda),
-            "metal" => Ok(Backend::Metal),
+            "directml" => Ok(Backend::DirectMl),
             other => Err(format!("unknown backend: {other}")),
         }
     }
@@ -69,8 +65,6 @@ impl std::str::FromStr for Backend {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GpuInfo {
     pub name: String,
-    /// ggml backend that reported the device, e.g. "Vulkan" or "CUDA".
-    pub backend: String,
     /// True for integrated GPUs.
     pub integrated: bool,
     pub memory_total: u64,
@@ -86,7 +80,7 @@ pub struct DeviceInfo {
     pub cpu_threads: u32,
     pub memory_total: u64,
     pub gpus: Vec<GpuInfo>,
-    /// Backend the peer transcribes with.
+    /// Backend the peer speaks with.
     pub backend: Backend,
     /// Human readable name of the device doing the work, e.g. "NVIDIA GeForce RTX 4070".
     pub accelerator: String,
@@ -95,36 +89,36 @@ pub struct DeviceInfo {
 /// Result of a benchmark run on the peer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BenchmarkResult {
-    pub model: String,
+    /// Voice the benchmark text was spoken with.
+    pub voice: String,
     pub backend: Backend,
-    /// Length of the benchmark audio.
+    /// Length of the speech that was produced.
     pub audio_ms: u64,
-    /// Time needed to transcribe it (model already loaded).
+    /// Time needed to produce it (voice already loaded).
     pub processing_ms: u64,
 }
 
 impl BenchmarkResult {
     /// How many times faster than real time the peer is. This is the basis of
-    /// the transcription score.
+    /// the speech score.
     pub fn speed(&self) -> f64 {
         self.audio_ms as f64 / self.processing_ms.max(1) as f64
     }
 }
 
-/// The server's rules for which model to use.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ModelPolicy {
-    /// When set, every peer must use this model unless a request overrides it.
-    pub enforced: Option<ModelSpec>,
-    /// Models requests may ask for (peers download them on demand).
-    pub allowed: Vec<ModelSpec>,
-}
-
 /// Asks a peer to measure its speed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BenchmarkRequest {
-    /// Model to benchmark; `None` means the peer's own configured model.
-    pub model: Option<ModelSpec>,
+    /// Voice to benchmark. The same one for every peer, so that scores can be compared.
+    pub voice: VoiceSpec,
+}
+
+/// Response body of the peers' voice list ([`crate::PEER_VOICES_PATH`]).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceList {
+    pub voices: Vec<VoiceSpec>,
+    /// The voice every peer is measured with. `None` while the server has no voices.
+    pub benchmark: Option<VoiceSpec>,
 }
 
 /// Request body of the enrollment endpoint.
@@ -154,12 +148,12 @@ pub enum PeerMessage {
         protocol_version: u32,
         client_version: String,
         device: DeviceInfo,
-        /// Names of the models available on disk.
-        models: Vec<String>,
+        /// Model hashes of the voices available on disk.
+        voices: Vec<String>,
         busy: bool,
     },
-    /// The set of models on disk changed (download finished).
-    Models { models: Vec<String> },
+    /// The set of voices on disk changed (download finished or voice removed).
+    Voices { voices: Vec<String> },
     /// A benchmark finished.
     Benchmark { result: BenchmarkResult },
     /// Answer to [`ServerMessage::Offer`].
@@ -168,27 +162,21 @@ pub enum PeerMessage {
         accept: bool,
         reason: Option<String>,
     },
-    /// A live segment, encrypted with the job's result key.
-    Segment {
-        job_id: Uuid,
-        seq: u32,
-        /// Sealed JSON of a [`crate::transcript::Segment`] (URL-safe base64).
-        sealed: String,
-    },
-    /// The job is done. `sealed` holds a [`crate::transcript::TranscriptResult`].
+    /// The job is done and all its audio was sent. `sealed` holds a [`crate::speech::SpeechResult`],
+    /// sealed as the last chunk of the audio stream.
     JobFinished { job_id: Uuid, seq: u32, sealed: String },
     /// The job failed on this peer.
     JobFailed {
         job_id: Uuid,
         error: String,
-        /// False when the audio itself is the problem and retrying elsewhere is pointless.
+        /// False when the text itself is the problem and retrying elsewhere is pointless.
         retryable: bool,
     },
 }
 
-/// Reason a peer gives when it declines an offer because the model is missing.
-/// The peer starts downloading the model at the same time.
-pub const DECLINE_MODEL_MISSING: &str = "model_missing";
+/// Reason a peer gives when it declines an offer because the voice is missing.
+/// The peer starts downloading the voice at the same time.
+pub const DECLINE_VOICE_MISSING: &str = "voice_missing";
 
 /// Reason a peer gives when it is already working.
 pub const DECLINE_BUSY: &str = "busy";
@@ -201,26 +189,27 @@ pub enum ServerMessage {
     Welcome {
         peer_id: Uuid,
         server_version: String,
-        policy: ModelPolicy,
+        /// Every voice the server offers.
+        voices: Vec<VoiceSpec>,
         /// The server has no valid score for this peer yet.
         benchmark: Option<BenchmarkRequest>,
     },
+    /// The server's voices changed. Replaces the previous list.
+    Voices { voices: Vec<VoiceSpec> },
     /// "Are you there and free?" for a job.
     Offer {
         job_id: Uuid,
-        /// `None` means the peer's own configured model (server does not enforce one).
-        model: Option<ModelSpec>,
-        language: Option<String>,
-        translate: bool,
-        audio_ms: u64,
+        voice: VoiceSpec,
+        /// Length of the text in characters.
+        text_chars: u64,
     },
-    /// Audio of an accepted job follows in `chunk_count` binary frames.
-    Audio {
+    /// The text of an accepted job.
+    Text {
         job_id: Uuid,
         /// Server's ephemeral X25519 public key (URL-safe base64).
         ephemeral_public_key: String,
-        chunk_count: u32,
-        sample_count: u64,
+        /// Sealed JSON of a [`crate::speech::SpeechTask`] (URL-safe base64).
+        sealed: String,
     },
     /// Stop working on a job.
     Cancel { job_id: Uuid },
@@ -260,24 +249,18 @@ mod tests {
     }
 
     #[test]
-    fn backend_parsing() {
-        assert_eq!("CUDA".parse::<Backend>().unwrap(), Backend::Cuda);
-        assert_eq!("metal".parse::<Backend>().unwrap(), Backend::Metal);
-    }
-
-    #[test]
-    fn metal_backend_roundtrips_in_json() {
-        // An older server without `Metal` cannot parse this and used to drop the hello silently.
-        let json = serde_json::to_string(&Backend::Metal).unwrap();
-        assert_eq!(json, "\"metal\"");
-        assert_eq!(serde_json::from_str::<Backend>(&json).unwrap(), Backend::Metal);
-        assert!(serde_json::from_str::<Backend>("\"unknown\"").is_err());
+    fn backends_round_trip() {
+        for backend in Backend::ALL {
+            assert_eq!(backend.as_str().parse::<Backend>().unwrap(), backend);
+            assert_eq!(serde_json::to_string(&backend).unwrap(), format!("\"{backend}\""));
+        }
+        assert!("cuda".parse::<Backend>().is_err());
     }
 
     #[test]
     fn benchmark_speed() {
         let b = BenchmarkResult {
-            model: "tiny".into(),
+            voice: "en_US-lessac-medium".into(),
             backend: Backend::Cpu,
             audio_ms: 11_000,
             processing_ms: 1_000,

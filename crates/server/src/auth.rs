@@ -78,10 +78,10 @@ mod tests {
 
     #[test]
     fn tokens_are_unique_and_hashable() {
-        let a = generate_token("vra_");
-        let b = generate_token("vra_");
+        let a = generate_token("pra_");
+        let b = generate_token("pra_");
         assert_ne!(a, b);
-        assert!(a.starts_with("vra_"));
+        assert!(a.starts_with("pra_"));
         assert_eq!(hash_token(&a), hash_token(&format!(" {a} ")));
         assert_eq!(hash_token(&a).len(), 64);
         assert!(!redact(&a).contains(&a[10..]));

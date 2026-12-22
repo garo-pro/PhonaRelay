@@ -1,4 +1,4 @@
-//! VerbaRelay client: a background peer that transcribes audio for a server.
+//! PhonaRelay client: a background peer that speaks text for a server.
 //!
 //! Started without arguments it runs in the background (setting itself up on the
 //! first start). Starting it again while it runs opens the settings window.
@@ -15,37 +15,36 @@ mod engine;
 mod gui;
 mod ipc;
 mod logging;
-mod models;
 mod net;
-mod packages;
 mod release;
 mod setup;
 mod tones;
 #[cfg(feature = "gui")]
 mod tray;
 mod updater;
+mod voices;
 mod worker;
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
+use phonarelay_protocol::messages::Backend;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
-use verbarelay_protocol::messages::Backend;
 
 use crate::agent::{Agent, AgentExit};
 use crate::config::{ClientConfig, Paths};
 use crate::release::BuildInfo;
 use crate::tones::Tone;
+use crate::worker::Compute;
 
 #[derive(Parser)]
 #[command(
-    name = "verbarelay-client",
+    name = "phonarelay-client",
     version,
-    about = "Transcribes audio in the background for a VerbaRelay server"
+    about = "Speaks text in the background for a PhonaRelay server"
 )]
 struct Cli {
     /// Never open windows; use the terminal instead.
@@ -65,16 +64,16 @@ enum Command {
     /// Set up this device (again). Without options it asks interactively.
     Setup {
         /// Server address, for unattended setup.
-        #[arg(long, requires = "backend")]
+        #[arg(long)]
         server: Option<String>,
         /// Device name (defaults to the host name).
         #[arg(long)]
         name: Option<String>,
-        /// Compute backend for unattended setup: cuda, vulkan, metal or cpu.
+        /// Compute backend for unattended setup: cpu or directml. Measured if not given.
         #[arg(long, requires = "server")]
         backend: Option<Backend>,
-        /// Master password for unattended setup (better: VERBARELAY_MASTER_PASSWORD).
-        #[arg(long, env = "VERBARELAY_MASTER_PASSWORD", hide_env_values = true)]
+        /// Master password for unattended setup (better: PHONARELAY_MASTER_PASSWORD).
+        #[arg(long, env = "PHONARELAY_MASTER_PASSWORD", hide_env_values = true)]
         master_password: Option<String>,
     },
     /// Show the settings (updates and tones).
@@ -83,20 +82,20 @@ enum Command {
     Status,
     /// Ask the running client to reload its configuration file.
     Reload,
-    /// Measure the transcription speed with the configured model.
+    /// Measure the speed with the server's benchmark voice.
     Benchmark,
     /// Turn starting with the user session on or off.
     Autostart {
         #[arg(value_parser = ["enable", "disable"])]
         state: String,
     },
-    /// Transcription worker process (internal).
+    /// Speech worker process (internal).
     #[command(hide = true)]
     Worker {
         #[arg(long)]
-        model: PathBuf,
-        #[arg(long)]
         backend: Backend,
+        #[arg(long, default_value_t = 0)]
+        device: u32,
         #[arg(long, default_value_t = 0)]
         threads: u32,
     },
@@ -139,11 +138,16 @@ fn real_main(mut cli: Cli) -> anyhow::Result<()> {
     // Internal subcommands first: they must not touch logs or configuration.
     match &cli.command {
         Some(Command::Worker {
-            model,
             backend,
+            device,
             threads,
         }) => {
-            return worker::run_worker(&paths.install_dir, model, *backend, *threads);
+            let compute = Compute {
+                backend: *backend,
+                device: *device,
+                threads: *threads,
+            };
+            return worker::run_worker(&paths.install_dir, compute);
         }
         Some(Command::DetectDevices) => return worker::run_detect(&paths.install_dir),
         _ => {}
@@ -168,10 +172,10 @@ fn real_main(mut cli: Cli) -> anyhow::Result<()> {
             if ipc::agent_running(&paths) {
                 bail!("the client is running; quit it before setting it up again");
             }
-            match (server, backend) {
-                (Some(server_url), Some(backend)) => {
+            match server {
+                Some(server_url) => {
                     let master_password =
-                        master_password.context("set VERBARELAY_MASTER_PASSWORD for unattended setup")?;
+                        master_password.context("set PHONARELAY_MASTER_PASSWORD for unattended setup")?;
                     let device_name = name.unwrap_or_else(|| detect::host_info().0);
                     let input = setup::SetupInput {
                         allow_insecure: server_url.trim().starts_with("http://"),
@@ -184,7 +188,7 @@ fn real_main(mut cli: Cli) -> anyhow::Result<()> {
                         .block_on(setup::complete(&paths, input, &|m| println!("{m}")))?;
                     println!("Set up as '{}' on {}.", config.device_name, config.server_url);
                 }
-                _ => {
+                None => {
                     interactive_setup(&cli, &paths)?;
                 }
             }
@@ -203,19 +207,25 @@ fn real_main(mut cli: Cli) -> anyhow::Result<()> {
         }
         Some(Command::Benchmark) => {
             let config = ClientConfig::load(&paths.config_file).context("the client is not set up yet")?;
-            let store = models::ModelStore::new(paths.models_dir.clone());
-            let model = store
-                .path_of_name(&config.model)
-                .with_context(|| format!("model {} is not downloaded yet", config.model))?;
-            let result = tokio::runtime::Runtime::new()?.block_on(benchmark::run(
-                &model,
-                &config.model,
-                config.backend,
-                config.threads,
-            ))?;
-            println!("Model: {}", result.model);
+            let store = voices::VoiceStore::new(paths.voices_dir.clone());
+            let result = tokio::runtime::Runtime::new()?.block_on(async {
+                let server = voices::VoiceServer::new(&config)?;
+                let voice = server
+                    .benchmark_voice()
+                    .await?
+                    .context("the server has no voices yet")?;
+                store.ensure(&server, &voice).await?;
+                let devices = worker::detect_devices().await.unwrap_or_default();
+                let compute = Compute {
+                    backend: config.backend,
+                    device: detect::best_gpu(&devices).map_or(0, |d| d.index),
+                    threads: config.threads,
+                };
+                benchmark::run(compute, &store, &voice).await
+            })?;
+            println!("Voice: {}", result.voice);
             println!("Backend: {}", result.backend.display_name());
-            println!("Speed: {:.1} times real time (transcription score)", result.speed());
+            println!("Speed: {:.1} times real time (speech score)", result.speed());
             Ok(())
         }
         Some(Command::Autostart { state }) => {
@@ -261,9 +271,9 @@ fn open_settings(cli: &Cli, paths: &Paths) -> anyhow::Result<()> {
         yes_no(config.updates.include_dev_builds)
     );
     println!("Play tones: {}", yes_no(config.tones.enabled));
-    println!("Play tones for transcription jobs: {}", yes_no(config.tones.jobs));
+    println!("Play tones for speech jobs: {}", yes_no(config.tones.jobs));
     println!(
-        "Edit [updates] and [tones] in the file; a running client picks up changes with: verbarelay-client reload"
+        "Edit [updates] and [tones] in the file; a running client picks up changes with: phonarelay-client reload"
     );
     Ok(())
 }
@@ -295,7 +305,7 @@ fn run_background(cli: &Cli, paths: &Paths) -> anyhow::Result<()> {
             warn!("registering autostart failed: {e:#}");
         }
 
-        info!(version = %info.describe(), server = %config.server_url, backend = %config.backend, "VerbaRelay client starting");
+        info!(version = %info.describe(), server = %config.server_url, backend = %config.backend, "PhonaRelay client starting");
         tones::configure(&config.tones);
         if !std::mem::replace(&mut greeted, true) {
             tones::play(Tone::Startup);
@@ -318,7 +328,7 @@ fn run_background(cli: &Cli, paths: &Paths) -> anyhow::Result<()> {
                     config.save(&paths.config_file)?;
                 }
                 if !gui_available(cli) {
-                    bail!("the server rejected this device (token expired or revoked); run `verbarelay-client setup`");
+                    bail!("the server rejected this device (token expired or revoked); run `phonarelay-client setup`");
                 }
             }
         }

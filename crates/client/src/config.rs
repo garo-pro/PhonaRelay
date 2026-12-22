@@ -2,39 +2,39 @@
 //!
 //! * Configuration: `<config dir>/client.toml` (server, token, backend, update and tone settings)
 //! * Private key:   `<config dir>/peer.key` (never leaves the device)
-//! * Models, logs:  `<data dir>/models`, `<data dir>/logs`
+//! * Voices, logs:  `<data dir>/voices`, `<data dir>/logs`
 //! * Program files: the directory of the executable (native libraries live next to it)
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
+use phonarelay_protocol::crypto::PeerKeypair;
+use phonarelay_protocol::messages::Backend;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use verbarelay_protocol::crypto::PeerKeypair;
-use verbarelay_protocol::messages::Backend;
-use verbarelay_protocol::models;
 use zeroize::Zeroizing;
 
 /// The client configuration file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientConfig {
-    /// Base URL of the server, e.g. "https://transcribe.example.com:8443".
+    /// Base URL of the server, e.g. "https://speech.example.com:8444".
     pub server_url: String,
     /// Name shown on the server.
     pub device_name: String,
-    /// Compute backend: "cuda", "vulkan", "metal" or "cpu".
+    /// Compute backend: "directml" (Windows GPUs) or "cpu".
     pub backend: Backend,
-    /// Model used when the server does not dictate one.
-    #[serde(default = "default_model")]
-    pub model: String,
-    /// CPU threads for transcription (0 = automatic).
+    /// Download all voices of the server in advance. Without it, a voice is
+    /// downloaded when it is first asked for.
+    #[serde(default = "default_true")]
+    pub preload_voices: bool,
+    /// CPU threads for speaking (0 = automatic).
     #[serde(default)]
     pub threads: u32,
     /// Additional CA certificate (PEM) to trust, for servers with a private CA.
     #[serde(default)]
     pub ca_certificate: Option<PathBuf>,
-    /// Allow plain http:// servers. Only for testing; audio stays encrypted per job.
+    /// Allow plain http:// servers. Only for testing; text and audio stay encrypted per job.
     #[serde(default)]
     pub allow_insecure: bool,
     /// Set by enrollment.
@@ -102,7 +102,7 @@ pub struct ToneSettings {
     /// Play tones at all (startup, updates, restart, shutdown).
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Also play a tone when a transcription job arrives and when it finishes.
+    /// Also play a tone when a speech job arrives and when it finishes.
     #[serde(default)]
     pub jobs: bool,
 }
@@ -120,10 +120,6 @@ fn default_true() -> bool {
     true
 }
 
-fn default_model() -> String {
-    models::DEFAULT_MODEL.to_string()
-}
-
 impl Default for UpdateSettings {
     fn default() -> Self {
         Self {
@@ -139,7 +135,7 @@ impl ClientConfig {
             server_url,
             device_name,
             backend,
-            model: default_model(),
+            preload_voices: true,
             threads: 0,
             ca_certificate: None,
             allow_insecure: false,
@@ -176,7 +172,7 @@ impl ClientConfig {
     /// Writes the configuration atomically with owner-only permissions.
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         let text = format!(
-            "# VerbaRelay client configuration. Written by the setup; editing by hand is fine.\n{}",
+            "# PhonaRelay client configuration. Written by the setup; editing by hand is fine.\n{}",
             toml::to_string_pretty(self)?
         );
         write_private(path, text.as_bytes())
@@ -197,7 +193,7 @@ impl ClientConfig {
         } else {
             bail!("unsupported server URL");
         };
-        Ok(format!("{ws}{}", verbarelay_protocol::PEER_CONNECT_PATH))
+        Ok(format!("{ws}{}", phonarelay_protocol::PEER_CONNECT_PATH))
     }
 }
 
@@ -256,7 +252,7 @@ pub struct Paths {
     pub config_file: PathBuf,
     pub key_file: PathBuf,
     pub data_dir: PathBuf,
-    pub models_dir: PathBuf,
+    pub voices_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub runtime_dir: PathBuf,
     /// Directory of the executable and the native libraries.
@@ -265,17 +261,17 @@ pub struct Paths {
 
 impl Paths {
     pub fn detect() -> anyhow::Result<Self> {
-        let dirs = directories::ProjectDirs::from("", "", "verbarelay").context("no home directory found")?;
+        let dirs = directories::ProjectDirs::from("", "", "phonarelay").context("no home directory found")?;
         let exe = std::env::current_exe().context("locating the executable")?;
         let install_dir = exe.parent().context("executable has no directory")?.to_path_buf();
         let config_dir =
-            std::env::var_os("VERBARELAY_CONFIG_DIR").map_or_else(|| dirs.config_dir().to_path_buf(), PathBuf::from);
+            std::env::var_os("PHONARELAY_CONFIG_DIR").map_or_else(|| dirs.config_dir().to_path_buf(), PathBuf::from);
         let data_dir =
-            std::env::var_os("VERBARELAY_DATA_DIR").map_or_else(|| dirs.data_local_dir().to_path_buf(), PathBuf::from);
+            std::env::var_os("PHONARELAY_DATA_DIR").map_or_else(|| dirs.data_local_dir().to_path_buf(), PathBuf::from);
         Ok(Self {
             config_file: config_dir.join("client.toml"),
             key_file: config_dir.join("peer.key"),
-            models_dir: data_dir.join("models"),
+            voices_dir: data_dir.join("voices"),
             logs_dir: data_dir.join("logs"),
             runtime_dir: data_dir.join("run"),
             data_dir,
@@ -287,11 +283,11 @@ impl Paths {
     pub fn load_or_create_keypair(&self) -> anyhow::Result<PeerKeypair> {
         if self.key_file.exists() {
             let text = Zeroizing::new(std::fs::read_to_string(&self.key_file)?);
-            let bytes = verbarelay_protocol::crypto::decode_key(&text).context("the peer key file is damaged")?;
+            let bytes = phonarelay_protocol::crypto::decode_key(&text).context("the peer key file is damaged")?;
             return Ok(PeerKeypair::from_secret_bytes(bytes));
         }
         let pair = PeerKeypair::generate();
-        let encoded = Zeroizing::new(verbarelay_protocol::crypto::encode_key(&pair.secret_bytes()));
+        let encoded = Zeroizing::new(phonarelay_protocol::crypto::encode_key(&pair.secret_bytes()));
         write_private(&self.key_file, encoded.as_bytes())?;
         Ok(pair)
     }
@@ -310,8 +306,8 @@ mod tests {
     #[test]
     fn url_normalization() {
         assert_eq!(
-            normalize_server_url("example.com:8443/", false).unwrap(),
-            "https://example.com:8443"
+            normalize_server_url("example.com:8444/", false).unwrap(),
+            "https://example.com:8444"
         );
         assert!(normalize_server_url("http://example.com", false).is_err());
         assert_eq!(
@@ -324,10 +320,10 @@ mod tests {
 
     #[test]
     fn connect_url() {
-        let config = ClientConfig::new("https://example.com:8443".into(), "pc".into(), Backend::Cpu);
+        let config = ClientConfig::new("https://example.com:8444".into(), "pc".into(), Backend::Cpu);
         assert_eq!(
             config.connect_url().unwrap(),
-            "wss://example.com:8443/api/v1/peers/connect"
+            "wss://example.com:8444/api/v1/peers/connect"
         );
     }
 
@@ -335,15 +331,16 @@ mod tests {
     fn save_and_load() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("client.toml");
-        let mut config = ClientConfig::new("example.com".into(), "pc".into(), Backend::Cuda);
+        let mut config = ClientConfig::new("example.com".into(), "pc".into(), Backend::DirectMl);
         config.credentials = Some(Credentials {
             peer_id: Uuid::new_v4(),
-            token: "vrp_x".into(),
+            token: "prp_x".into(),
         });
         config.save(&path).unwrap();
         let loaded = ClientConfig::load(&path).unwrap();
-        assert_eq!(loaded.backend, Backend::Cuda);
-        assert_eq!(loaded.credentials.unwrap().token, "vrp_x");
+        assert_eq!(loaded.backend, Backend::DirectMl);
+        assert_eq!(loaded.credentials.unwrap().token, "prp_x");
+        assert!(loaded.preload_voices);
         assert_eq!(loaded.updates, UpdateSettings::default());
         assert_eq!(loaded.tones, ToneSettings::default());
     }

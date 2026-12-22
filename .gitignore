@@ -19,8 +19,9 @@ peer.key
 *.minisig2
 !*.pub.minisign
 
-# Models and logs
-*.bin
+# Voices and logs
+*.onnx
+*.onnx.json
 *.partial
 logs/
 

@@ -1,5 +1,5 @@
 //! Client logging: daily rotated files in `<data dir>/logs`, plus stderr when
-//! a terminal is attached. Tokens, audio and transcript text are never logged.
+//! a terminal is attached. Tokens, texts and audio are never logged.
 
 use std::path::Path;
 

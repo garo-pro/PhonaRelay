@@ -1,4 +1,4 @@
-//! Binary WebSocket frames.
+//! Binary WebSocket frames: the speech a peer sends to the server.
 //!
 //! Layout of an audio chunk frame:
 //!
@@ -15,7 +15,7 @@ use uuid::Uuid;
 /// Frame kind byte of an encrypted audio chunk.
 pub const KIND_AUDIO_CHUNK: u8 = 1;
 
-/// Size of the plaintext audio carried per chunk (1 MiB).
+/// Most plaintext audio carried per chunk (1 MiB).
 pub const AUDIO_CHUNK_SIZE: usize = 1024 * 1024;
 
 const HEADER_LEN: usize = 1 + 16 + 4 + 1;

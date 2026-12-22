@@ -1,97 +1,73 @@
-//! Speed measurement with a bundled speech sample.
+//! Speed measurement with a fixed text.
 //!
-//! The sample is the first two minutes of John F. Kennedy's inaugural address
-//! (1961, public domain, original recording of the JFK Library). It is long
-//! enough to cover several 30 second Whisper windows without repeating itself,
-//! so the score is not skewed by caching or repeated text.
+//! The text is ordinary prose with sentences of different lengths. It is spoken
+//! with the voice the server names, the same one for every device, so the scores
+//! of all devices can be compared.
 
-use std::path::Path;
 use std::time::Instant;
 
-use anyhow::{Context, bail};
+use anyhow::bail;
+use phonarelay_protocol::messages::BenchmarkResult;
+use phonarelay_protocol::speech::{SpeechOptions, SpeechTask, duration_ms};
+use phonarelay_protocol::voices::VoiceSpec;
 use tokio_util::sync::CancellationToken;
-use verbarelay_protocol::messages::{Backend, BenchmarkResult};
 
-use crate::worker::WorkerHandle;
+use crate::voices::VoiceStore;
+use crate::worker::{Compute, WorkerHandle};
 
-const SAMPLE_WAV: &[u8] = include_bytes!("../assets/benchmark.wav");
-/// Length of the uncounted warm-up run: the start of the sample.
-const WARMUP_SECONDS: usize = 11;
+const WARMUP: &str = "This first sentence warms up the device. It is not measured.";
 
-/// Decodes the bundled 16 kHz mono 16-bit WAV file.
-pub fn sample_pcm() -> anyhow::Result<Vec<i16>> {
-    parse_wav_16k_mono(SAMPLE_WAV)
-}
+const TEXT: &str = "The harbour was quiet when the first boats came in. \
+Nobody had expected them before noon, because the wind had turned during the night and the sea beyond the lighthouse was still rough. \
+A few people stood at the wall and counted the sails. \
+Seven had left on Monday; six were coming back. \
+Then someone shouted, and all of them saw the last one, far out and very small, moving slowly along the edge of the light. \
+It took another hour. \
+When the ropes were tied at last, the oldest of the fishermen climbed up the ladder, looked around, and asked whether there was any coffee left. \
+There was. \
+They sat down in the long room above the store, opened the windows, and told the whole story twice, once for those who had been there and once for those who had not. \
+What would you have done in their place?";
 
-fn parse_wav_16k_mono(bytes: &[u8]) -> anyhow::Result<Vec<i16>> {
-    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        bail!("not a WAV file");
-    }
-    let mut pos = 12;
-    let mut format_ok = false;
-    while pos + 8 <= bytes.len() {
-        let id = &bytes[pos..pos + 4];
-        let len = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into()?) as usize;
-        let body = bytes.get(pos + 8..pos + 8 + len).context("truncated WAV chunk")?;
-        if id == b"fmt " {
-            let channels = u16::from_le_bytes(body[2..4].try_into()?);
-            let rate = u32::from_le_bytes(body[4..8].try_into()?);
-            let bits = u16::from_le_bytes(body[14..16].try_into()?);
-            format_ok = channels == 1 && rate == verbarelay_protocol::SAMPLE_RATE && bits == 16;
-        } else if id == b"data" {
-            if !format_ok {
-                bail!("the benchmark sample must be 16 kHz mono 16-bit");
-            }
-            return Ok(verbarelay_protocol::frames::bytes_to_pcm(body));
-        }
-        pos += 8 + len + (len & 1);
-    }
-    bail!("WAV file without data")
-}
-
-/// Measures the speed of a loaded worker. One warm-up run is not counted.
-pub async fn measure(worker: &mut WorkerHandle, model_name: &str) -> anyhow::Result<BenchmarkResult> {
-    let pcm = sample_pcm()?;
-    let audio_ms = pcm.len() as u64 * 1000 / u64::from(verbarelay_protocol::SAMPLE_RATE);
+/// Measures the speed of a running worker. The warm-up is not counted: it loads
+/// the voice and includes one-time GPU setup costs.
+pub async fn measure(
+    worker: &mut WorkerHandle,
+    store: &VoiceStore,
+    voice: &VoiceSpec,
+) -> anyhow::Result<BenchmarkResult> {
+    let (model, config) = (store.model_path(voice), store.config_path(voice));
     let cancel = CancellationToken::new();
-    // Warm-up: the first run includes one-time GPU setup costs.
-    let warmup_len = (WARMUP_SECONDS * verbarelay_protocol::SAMPLE_RATE as usize).min(pcm.len());
-    let warmup = &pcm[..warmup_len];
-    worker
-        .transcribe(warmup, Some("en".into()), false, &cancel, |_| {})
-        .await?;
+    let task = |text: &str| SpeechTask {
+        text: text.to_string(),
+        options: SpeechOptions::default(),
+    };
+    // GPUs also prepare for the lengths of the sentences, so the text itself runs once uncounted.
+    worker.speak(&model, &config, &task(WARMUP), &cancel, |_, _| {}).await?;
+    worker.speak(&model, &config, &task(TEXT), &cancel, |_, _| {}).await?;
+
+    let mut audio_ms = 0;
     let started = Instant::now();
-    let output = worker
-        .transcribe(&pcm, Some("en".into()), false, &cancel, |_| {})
+    let processing_ms = worker
+        .speak(&model, &config, &task(TEXT), &cancel, |rate, pcm| {
+            audio_ms += duration_ms(pcm.len() as u64, rate);
+        })
         .await?;
     let wall_ms = started.elapsed().as_millis() as u64;
+    if audio_ms == 0 {
+        bail!("the voice produced no audio");
+    }
     Ok(BenchmarkResult {
-        model: model_name.to_string(),
-        backend: worker.backend,
+        voice: voice.name.clone(),
+        backend: worker.compute.backend,
         audio_ms,
-        processing_ms: output.processing_ms.max(1).min(wall_ms.max(1)),
+        processing_ms: processing_ms.max(1).min(wall_ms.max(1)),
     })
 }
 
 /// Starts a worker, measures and stops it again.
-pub async fn run(
-    model_path: &Path,
-    model_name: &str,
-    backend: Backend,
-    threads: u32,
-) -> anyhow::Result<BenchmarkResult> {
-    let mut worker = WorkerHandle::start(model_path, backend, threads).await?;
-    let result = measure(&mut worker, model_name).await;
+pub async fn run(compute: Compute, store: &VoiceStore, voice: &VoiceSpec) -> anyhow::Result<BenchmarkResult> {
+    let mut worker = WorkerHandle::start(compute).await?;
+    let result = measure(&mut worker, store, voice).await;
     worker.shutdown().await;
     result
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn bundled_sample_is_valid() {
-        let pcm = super::sample_pcm().unwrap();
-        let seconds = pcm.len() / 16_000;
-        assert!((100..=130).contains(&seconds), "sample is {seconds} s long");
-    }
 }

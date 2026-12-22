@@ -1,18 +1,19 @@
-# VerbaRelay client configuration.
+# PhonaRelay client configuration.
 # The setup writes this file to:
-#   Windows: %APPDATA%\verbarelay\config\client.toml
-#   Linux:   ~/.config/verbarelay/client.toml
-# Editing by hand is fine; run `verbarelay-client reload` afterwards.
+#   Windows: %APPDATA%\phonarelay\config\client.toml
+#   Linux:   ~/.config/phonarelay/client.toml
+# Editing by hand is fine; run `phonarelay-client reload` afterwards.
 
-# Address of the VerbaRelay server.
-server_url = "https://transcribe.example.com:8443"
+# Address of the PhonaRelay server.
+server_url = "https://speech.example.com:8444"
 # Name of this device on the server.
 device_name = "desktop"
-# Compute backend: "cuda" (NVIDIA), "vulkan" (any GPU) or "cpu".
-backend = "cuda"
-# Model used only when the server does not dictate one.
-model = "large-v3-turbo"
-# CPU threads for transcription; 0 picks a sensible number.
+# Compute backend: "cpu", or "directml" for any graphics card on Windows. The setup
+# measures both and keeps the faster one.
+backend = "cpu"
+# Load all voices at the start, so that the first job of a voice does not wait.
+preload_voices = true
+# CPU threads for speech; 0 picks a sensible number.
 threads = 0
 # Trust an additional CA certificate (for servers with a private CA).
 # ca_certificate = "/path/to/ca.pem"
@@ -22,7 +23,7 @@ allow_insecure = false
 # Written by the setup. The token identifies this device; keep it private.
 # [credentials]
 # peer_id = "00000000-0000-0000-0000-000000000000"
-# token = "vrp_..."
+# token = "prp_..."
 
 # User settings, also available in the settings window.
 [updates]
@@ -34,5 +35,5 @@ include_dev_builds = false
 [tones]
 # Play tones on startup, updates, restart and shutdown. The sounds are built in.
 enabled = true
-# Also play a tone when a transcription job arrives and finishes (needs enabled = true).
+# Also play a tone when a speech job arrives and finishes (needs enabled = true).
 jobs = false

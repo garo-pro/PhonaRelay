@@ -48,7 +48,7 @@ fn add_field<W: WxWidget>(sizer: &BoxSizer, widget: &W) {
 }
 
 pub fn error_box(parent: &Frame, message: &str) {
-    MessageDialog::builder(parent, message, "VerbaRelay")
+    MessageDialog::builder(parent, message, "PhonaRelay")
         .with_style(MessageDialogStyle::OK | MessageDialogStyle::IconError)
         .build()
         .show_modal();
@@ -97,7 +97,7 @@ pub fn run_setup(paths: Paths) -> Option<ClientConfig> {
         let options: Rc<RefCell<Vec<BackendOption>>> = Rc::new(RefCell::new(Vec::new()));
 
         let frame = Frame::builder()
-            .with_title("VerbaRelay setup")
+            .with_title("PhonaRelay setup")
             .with_size(Size::new(620, 560))
             .build();
         let panel = Panel::builder(&frame).build();
@@ -105,7 +105,7 @@ pub fn run_setup(paths: Paths) -> Option<ClientConfig> {
 
         let intro = StaticText::builder(&panel)
             .with_label(
-                "Connect this computer to a VerbaRelay server. Afterwards it transcribes audio in the background.",
+                "Connect this computer to a PhonaRelay server. Afterwards it turns text into speech in the background.",
             )
             .build();
         intro.wrap(580);
@@ -156,22 +156,17 @@ pub fn run_setup(paths: Paths) -> Option<ClientConfig> {
         close_on_escape(frame);
         present(frame, &server);
 
-        // Hardware detection with a short speed test runs right away.
+        // Hardware detection runs right away.
         let detect_tx = tx.clone();
-        let detect_paths = paths.clone();
         std::thread::spawn(move || {
             let Ok(runtime) = tokio::runtime::Runtime::new() else {
                 return;
             };
-            let progress_tx = detect_tx.clone();
-            let progress = move |msg: String| {
-                let _ = progress_tx.send(SetupEvent::Progress(msg));
-            };
-            let detection = runtime.block_on(setup::detect(&detect_paths, true, &progress));
+            let detection = runtime.block_on(setup::detect());
             let _ = detect_tx.send(SetupEvent::Detected(detection.options, detection.note));
         });
 
-        // Connect: enroll, install CUDA if chosen, save.
+        // Connect: enroll, measure if chosen, save.
         let connect_tx = tx.clone();
         let connect_paths = paths.clone();
         let connect_options = options.clone();
@@ -242,8 +237,7 @@ pub fn run_setup(paths: Paths) -> Option<ClientConfig> {
                         for option in &found {
                             backend.append(&option.label());
                         }
-                        let recommended = found.iter().position(|o| o.recommended).unwrap_or(0);
-                        backend.set_selection(recommended as u32);
+                        backend.set_selection(0);
                         backend.enable(true);
                         connect.enable(true);
                         *options.borrow_mut() = found;
@@ -288,7 +282,7 @@ pub fn settings_window(paths: &Paths) -> Option<Frame> {
     let config = match ClientConfig::load(&paths.config_file) {
         Ok(c) => c,
         Err(e) => {
-            let frame = Frame::builder().with_title("VerbaRelay").build();
+            let frame = Frame::builder().with_title("PhonaRelay").build();
             error_box(&frame, &format!("The configuration could not be read: {e:#}"));
             frame.close(true);
             return None;
@@ -296,7 +290,7 @@ pub fn settings_window(paths: &Paths) -> Option<Frame> {
     };
 
     let frame = Frame::builder()
-        .with_title("VerbaRelay settings")
+        .with_title("PhonaRelay settings")
         .with_size(Size::new(560, 580))
         .build();
     let panel = Panel::builder(&frame).build();
@@ -357,7 +351,7 @@ pub fn settings_window(paths: &Paths) -> Option<Frame> {
     add_field(&sizer, &tones);
 
     let job_tones = CheckBox::builder(&panel)
-        .with_label("Play tones when a transcription job arrives and finishes")
+        .with_label("Play tones when a speech job arrives and finishes")
         .build();
     job_tones.set_value(config.tones.jobs);
     job_tones.enable(config.tones.enabled);
@@ -420,8 +414,9 @@ pub fn status_text(paths: &Paths, config: &ClientConfig) -> String {
                 if s.connected { "connected" } else { "not connected" }
             ));
             lines.push(format!("Device: {} via {}", s.accelerator, s.backend));
+            lines.push(format!("Voices: {} of {} downloaded", s.voices_ready, s.voices_total));
             lines.push(format!(
-                "Transcription score: {}",
+                "Speech score: {}",
                 s.score
                     .map_or_else(|| "not measured in this session".into(), |v| format!("{v:.1}"))
             ));

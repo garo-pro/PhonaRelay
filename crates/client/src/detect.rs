@@ -1,13 +1,10 @@
-//! Hardware detection and the backend recommendation shown during setup.
+//! Hardware detection and the backend choices shown during setup.
 //!
-//! Detection runs in a child process. The recommendation works in two steps:
-//! 1. by device type: an NVIDIA GPU suggests CUDA, an Apple GPU Metal, another dedicated GPU Vulkan,
-//!    and an integrated GPU alone the CPU;
-//! 2. by measurement: every backend that is usable without a download is
-//!    benchmarked with the tiny model, and the fastest wins. This catches cases
-//!    like a weak integrated GPU that Vulkan finds but the CPU outperforms.
+//! Piper is quick on ordinary CPUs, and a GPU only wins with large voices or a
+//! weak CPU. No rule predicts that well, so the default is to measure: after
+//! connecting, setup speaks a text with every backend and keeps the fastest.
 
-use verbarelay_protocol::messages::{Backend, DeviceInfo, GpuInfo};
+use phonarelay_protocol::messages::{Backend, DeviceInfo, GpuInfo};
 
 use crate::engine::EngineDevice;
 
@@ -32,19 +29,15 @@ pub fn device_info(devices: &[EngineDevice], backend: Backend) -> DeviceInfo {
     let (hostname, cpu_name, cpu_threads, memory_total) = host_info();
     let gpus: Vec<GpuInfo> = devices
         .iter()
-        .filter(|d| d.is_gpu())
         .map(|d| GpuInfo {
-            name: d.description.clone(),
-            backend: d.backend.clone(),
-            integrated: d.kind == "igpu",
+            name: d.name.clone(),
+            integrated: d.integrated,
             memory_total: d.memory_total,
         })
         .collect();
     let accelerator = match backend {
         Backend::Cpu => cpu_name.clone(),
-        Backend::Cuda => best_gpu(devices, "CUDA").map_or_else(|| "NVIDIA GPU".into(), |d| d.description.clone()),
-        Backend::Vulkan => best_gpu(devices, "Vulkan").map_or_else(|| "Vulkan GPU".into(), |d| d.description.clone()),
-        Backend::Metal => best_gpu(devices, "MTL").map_or_else(|| "Apple GPU".into(), |d| d.description.clone()),
+        Backend::DirectMl => best_gpu(devices).map_or_else(|| "GPU".into(), |d| d.name.clone()),
     };
     DeviceInfo {
         hostname,
@@ -59,184 +52,101 @@ pub fn device_info(devices: &[EngineDevice], backend: Backend) -> DeviceInfo {
     }
 }
 
-fn best_gpu<'a>(devices: &'a [EngineDevice], backend: &str) -> Option<&'a EngineDevice> {
-    devices
-        .iter()
-        .filter(|d| d.is_gpu() && d.backend.eq_ignore_ascii_case(backend))
-        .max_by_key(|d| (d.kind == "gpu", d.memory_total))
+/// The GPU to use: a dedicated one before an integrated one, then by memory.
+pub fn best_gpu(devices: &[EngineDevice]) -> Option<&EngineDevice> {
+    devices.iter().max_by_key(|d| (!d.integrated, d.memory_total))
 }
 
-fn has_nvidia(devices: &[EngineDevice]) -> bool {
-    devices.iter().any(|d| {
-        d.is_gpu() && (d.backend.eq_ignore_ascii_case("CUDA") || d.description.to_ascii_uppercase().contains("NVIDIA"))
-    })
-}
-
-/// One selectable backend in the setup.
-#[derive(Debug, Clone)]
+/// One choice in the setup. `backend` is `None` for "measure and decide".
+#[derive(Debug, Clone, PartialEq)]
 pub struct BackendOption {
-    pub backend: Backend,
+    pub backend: Option<Backend>,
     /// Device that would do the work.
     pub device: String,
-    /// The backend needs an extra download first (CUDA runtime).
-    pub needs_download: bool,
-    /// Measured speed with the tiny model (times real time), if measured.
-    pub measured_speed: Option<f64>,
-    pub recommended: bool,
 }
 
 impl BackendOption {
-    /// Text for the choice list, e.g. "CUDA (NVIDIA GPU): NVIDIA GeForce RTX 4070, recommended".
+    /// Text for the choice list, e.g. "DirectML (GPU): NVIDIA GeForce RTX 4070".
     pub fn label(&self) -> String {
-        let mut label = format!("{}: {}", self.backend.display_name(), self.device);
-        if let Some(speed) = self.measured_speed {
-            label.push_str(&format!(", {speed:.0} times real time"));
+        match self.backend {
+            Some(backend) => format!("{}: {}", backend.display_name(), self.device),
+            None => "Automatic: measure and use the fastest (recommended)".into(),
         }
-        if self.needs_download {
-            label.push_str(", needs a download of several hundred MB");
-        }
-        if self.recommended {
-            label.push_str(", recommended");
-        }
-        label
     }
 }
 
-/// Builds the options and marks the recommendation.
-/// `cuda_installed` tells whether the CUDA package is already present.
-pub fn backend_options(
-    devices: &[EngineDevice],
-    cuda_installed: bool,
-    measured: &[(Backend, f64)],
-) -> Vec<BackendOption> {
+/// The backends that exist on this machine, the CPU first.
+pub fn backends(devices: &[EngineDevice]) -> Vec<Backend> {
+    let mut backends = vec![Backend::Cpu];
+    if !devices.is_empty() {
+        backends.push(Backend::DirectMl);
+    }
+    backends
+}
+
+/// Builds the choices for the setup. The first one is the recommendation.
+pub fn backend_options(devices: &[EngineDevice]) -> Vec<BackendOption> {
     let (_, cpu_name, _, _) = host_info();
-    let speed_of = |b: Backend| measured.iter().find(|(m, _)| *m == b).map(|(_, s)| *s);
     let mut options = Vec::new();
-
-    if has_nvidia(devices) && cfg!(any(windows, target_os = "linux")) {
-        let device = best_gpu(devices, "CUDA")
-            .or_else(|| {
-                devices
-                    .iter()
-                    .find(|d| d.is_gpu() && d.description.to_ascii_uppercase().contains("NVIDIA"))
-            })
-            .map_or_else(|| "NVIDIA GPU".into(), |d| d.description.clone());
+    let backends = backends(devices);
+    if backends.len() > 1 {
         options.push(BackendOption {
-            backend: Backend::Cuda,
-            device,
-            needs_download: !cuda_installed,
-            measured_speed: speed_of(Backend::Cuda),
-            recommended: false,
+            backend: None,
+            device: String::new(),
         });
     }
-    if let Some(gpu) = best_gpu(devices, "MTL") {
-        options.push(BackendOption {
-            backend: Backend::Metal,
-            device: gpu.description.clone(),
-            needs_download: false,
-            measured_speed: speed_of(Backend::Metal),
-            recommended: false,
-        });
-    }
-    if let Some(gpu) = best_gpu(devices, "Vulkan") {
-        let kind = if gpu.kind == "igpu" { " (integrated)" } else { "" };
-        options.push(BackendOption {
-            backend: Backend::Vulkan,
-            device: format!("{}{kind}", gpu.description),
-            needs_download: false,
-            measured_speed: speed_of(Backend::Vulkan),
-            recommended: false,
-        });
-    }
-    options.push(BackendOption {
-        backend: Backend::Cpu,
-        device: cpu_name,
-        needs_download: false,
-        measured_speed: speed_of(Backend::Cpu),
-        recommended: false,
-    });
-
-    let recommended = recommend(devices, &options);
-    for o in &mut options {
-        o.recommended = o.backend == recommended;
-    }
+    options.extend(backends.into_iter().map(|backend| BackendOption {
+        backend: Some(backend),
+        device: match backend {
+            Backend::Cpu => cpu_name.clone(),
+            Backend::DirectMl => best_gpu(devices).map_or_else(String::new, |gpu| {
+                format!("{}{}", gpu.name, if gpu.integrated { " (integrated)" } else { "" })
+            }),
+        },
+    }));
     options
-}
-
-fn recommend(devices: &[EngineDevice], options: &[BackendOption]) -> Backend {
-    // NVIDIA hardware: CUDA is the fastest path even before it is measured.
-    if options.iter().any(|o| o.backend == Backend::Cuda) {
-        return Backend::Cuda;
-    }
-    // Otherwise trust measurements when there are any.
-    if let Some(best) = options
-        .iter()
-        .filter_map(|o| o.measured_speed.map(|s| (o.backend, s)))
-        .max_by(|a, b| a.1.total_cmp(&b.1))
-    {
-        return best.0;
-    }
-    // Apple Silicon: Metal is the fast path even before it is measured.
-    if options.iter().any(|o| o.backend == Backend::Metal) {
-        return Backend::Metal;
-    }
-    // Without measurements: a dedicated GPU beats the CPU, an integrated one usually does not.
-    if best_gpu(devices, "Vulkan").is_some_and(|d| d.kind == "gpu") {
-        return Backend::Vulkan;
-    }
-    Backend::Cpu
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn dev(backend: &str, kind: &str, description: &str) -> EngineDevice {
+    fn gpu(index: u32, name: &str, integrated: bool, memory_gb: u64) -> EngineDevice {
         EngineDevice {
-            index: 0,
-            name: description.into(),
-            description: description.into(),
-            backend: backend.into(),
-            kind: kind.into(),
-            memory_total: 8 << 30,
-            memory_free: 0,
+            index,
+            name: name.into(),
+            integrated,
+            memory_total: memory_gb << 30,
         }
     }
 
     #[test]
-    #[cfg(any(windows, target_os = "linux"))]
-    fn nvidia_recommends_cuda() {
-        let devices = vec![
-            dev("CPU", "cpu", "cpu"),
-            dev("Vulkan", "gpu", "NVIDIA GeForce RTX 4070"),
+    fn dedicated_gpu_is_preferred() {
+        let devices = [
+            gpu(0, "AMD Radeon(TM) Graphics", true, 16),
+            gpu(1, "NVIDIA GeForce RTX 4070", false, 12),
+            gpu(2, "Old card", false, 2),
         ];
-        let options = backend_options(&devices, false, &[]);
-        let rec = options.iter().find(|o| o.recommended).unwrap();
-        assert_eq!(rec.backend, Backend::Cuda);
-        assert!(rec.needs_download);
-        assert!(rec.label().contains("recommended"));
+        assert_eq!(best_gpu(&devices).unwrap().index, 1);
+        assert_eq!(
+            device_info(&devices, Backend::DirectMl).accelerator,
+            "NVIDIA GeForce RTX 4070"
+        );
+        assert!(best_gpu(&[]).is_none());
     }
 
     #[test]
-    fn integrated_gpu_loses_to_faster_cpu() {
-        let devices = vec![
-            dev("CPU", "cpu", "cpu"),
-            dev("Vulkan", "igpu", "AMD Radeon(TM) Graphics"),
-        ];
-        // Unmeasured: CPU.
-        let options = backend_options(&devices, false, &[]);
-        assert_eq!(options.iter().find(|o| o.recommended).unwrap().backend, Backend::Cpu);
-        // Measured: the faster one wins.
-        let options = backend_options(&devices, false, &[(Backend::Cpu, 9.0), (Backend::Vulkan, 4.0)]);
-        assert_eq!(options.iter().find(|o| o.recommended).unwrap().backend, Backend::Cpu);
-        let options = backend_options(&devices, false, &[(Backend::Cpu, 3.0), (Backend::Vulkan, 12.0)]);
-        assert_eq!(options.iter().find(|o| o.recommended).unwrap().backend, Backend::Vulkan);
-    }
-
-    #[test]
-    fn dedicated_amd_gpu_recommends_vulkan() {
-        let devices = vec![dev("CPU", "cpu", "cpu"), dev("Vulkan", "gpu", "AMD Radeon RX 7800 XT")];
-        let options = backend_options(&devices, false, &[]);
-        assert_eq!(options.iter().find(|o| o.recommended).unwrap().backend, Backend::Vulkan);
+    fn options_start_with_the_recommendation() {
+        let options = backend_options(&[gpu(0, "AMD Radeon(TM) Graphics", true, 16)]);
+        assert_eq!(options[0].backend, None);
+        assert_eq!(options[1].backend, Some(Backend::Cpu));
+        assert_eq!(
+            options[2].label(),
+            "DirectML (GPU): AMD Radeon(TM) Graphics (integrated)"
+        );
+        // Without a GPU there is nothing to measure.
+        let options = backend_options(&[]);
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].backend, Some(Backend::Cpu));
     }
 }

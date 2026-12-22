@@ -14,4 +14,4 @@ peer.key
 *.minisign
 *.minisig2
 *.sqlite3*
-*.bin
+*.onnx

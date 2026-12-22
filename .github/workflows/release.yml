@@ -16,7 +16,7 @@ name: Release
 # While MINISIGN_SECRET_KEY is set, every asset also gets an `<asset>.minisig`,
 # so those clients can still update to a build with the new key. Without
 # MINISIGN2_PUBLIC_KEY, builds embed MINISIGN_PUBLIC_KEY instead.
-# Clients verify every update and the CUDA package with the embedded key.
+# Clients verify every update with the embedded key.
 
 on:
   push:
@@ -33,14 +33,13 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  VERBARELAY_UPDATE_REPO: ${{ github.repository }}
-  VERBARELAY_UPDATE_PUBKEY: ${{ vars.MINISIGN2_PUBLIC_KEY || vars.MINISIGN_PUBLIC_KEY }}
+  PHONARELAY_UPDATE_REPO: ${{ github.repository }}
+  PHONARELAY_UPDATE_PUBKEY: ${{ vars.MINISIGN2_PUBLIC_KEY || vars.MINISIGN_PUBLIC_KEY }}
   MINISIGN_VERSION: 2.0.0
   # SHA-256 of minisign-$MINISIGN_VERSION-linux.tar.gz, whose .minisig2 was checked
   # against the SLH-DSA key in the minisign 2.0.0 release notes.
   MINISIGN_SHA256: 4bd0249e44dd9859f90da0b01eff8b837b34f3986bc77db35310ad370790e14f
-  VERBARELAY_COMMIT: ${{ github.sha }}
-  VULKAN_VERSION: 1.4.313.2
+  PHONARELAY_COMMIT: ${{ github.sha }}
 
 jobs:
   meta:
@@ -74,136 +73,63 @@ jobs:
     needs: meta
     runs-on: windows-2022
     env:
-      VERBARELAY_CHANNEL: ${{ needs.meta.outputs.channel }}
+      PHONARELAY_CHANNEL: ${{ needs.meta.outputs.channel }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # The engine only changes with engine/ or the toolkit versions. Bump the
-      # trailing number when the build commands below change.
+      # The engine only changes with engine/. Bump the trailing number when the build
+      # commands below change.
       - name: Cached native engine
         id: engine-cache
         uses: actions/cache@v6
         with:
           path: dist/engine
-          key: engine-${{ runner.os }}-${{ hashFiles('engine/**') }}-cuda12.8.1-vulkan${{ env.VULKAN_VERSION }}-1
-      # Packaging copies cuBLAS and the CUDA runtime from the toolkit, so it is
-      # installed even when the engine comes from the cache.
-      # The toolkit installer is slow; the action caches the downloaded
-      # installer and the installed tree between runs (use-github-cache).
-      - name: CUDA toolkit
-        id: cuda
-        uses: Jimver/cuda-toolkit@v0.2.36
-        with:
-          cuda: "12.8.1"
-          method: network
-          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust", "visual_studio_integration"]'
-          use-github-cache: true
-      - name: Vulkan SDK
+          key: engine-${{ runner.os }}-x64-${{ hashFiles('engine/**') }}-1
+      - name: Native engine (CPU, DirectML)
         if: steps.engine-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
-          curl.exe -o "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" -L "https://sdk.lunarg.com/sdk/download/$env:VULKAN_VERSION/windows/vulkansdk-windows-X64-$env:VULKAN_VERSION.exe"
-          & "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" --accept-licenses --default-answer --confirm-command install
-          Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\$env:VULKAN_VERSION"
-          Add-Content $env:GITHUB_PATH "C:\VulkanSDK\$env:VULKAN_VERSION\bin"
-      - name: Native engine (CPU variants, Vulkan, CUDA)
-        if: steps.engine-cache.outputs.cache-hit != 'true'
-        shell: pwsh
-        run: |
-          cmake -S engine -B build/engine -G "Visual Studio 17 2022" -A x64 -DVR_VULKAN=ON -DVR_CUDA=ON -DVR_CPU_ALL_VARIANTS=ON
+          cmake -S engine -B build/engine -G "Visual Studio 17 2022" -A x64
           cmake --build build/engine --config Release --parallel
           cmake --install build/engine --config Release --prefix dist/engine
       - name: Client
-        run: cargo build --release -p verbarelay-client
+        run: cargo build --release -p phonarelay-client
       - name: Package
         shell: pwsh
-        run: ./scripts/package-client.ps1 -Label "${{ needs.meta.outputs.label }}" -Binary target/release/verbarelay-client.exe -Engine dist/engine/bin -CudaBin "${{ steps.cuda.outputs.CUDA_PATH }}\bin" -Out dist/release
+        run: ./scripts/package-client.ps1 -Label "${{ needs.meta.outputs.label }}" -Binary target/release/phonarelay-client.exe -Engine dist/engine/bin -Out dist/release
       - uses: actions/upload-artifact@v7
         with:
           name: client-windows
           path: dist/release/*.zip
 
   client-linux:
-    name: Client (Linux)
+    name: Client (Linux, ${{ matrix.arch }})
     needs: meta
-    runs-on: ubuntu-22.04
-    # The CUDA development image brings nvcc, the runtime and cuBLAS; Ubuntu 22.04
-    # keeps the glibc requirement of the release low.
-    container: nvidia/cuda:12.8.1-devel-ubuntu22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Ubuntu 22.04 keeps the glibc requirement of the release low.
+          - arch: x86_64
+            os: ubuntu-22.04
+          - arch: aarch64
+            os: ubuntu-22.04-arm
+    runs-on: ${{ matrix.os }}
     env:
-      VERBARELAY_CHANNEL: ${{ needs.meta.outputs.channel }}
-    steps:
-      - name: Build dependencies
-        run: |
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            git curl wget ca-certificates build-essential pkg-config python3-pip zip zstd \
-            libgtk-3-dev libssl-dev libclang-dev gnupg
-          # The client build needs CMake, OpenSSL headers and libclang too: wxdragon
-          # builds wxWidgets with CMake, its build script downloads over native-tls,
-          # and it generates its FFI bindings with bindgen.
-          pip3 install "cmake>=3.28"
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      # The engine only changes with engine/ or the toolkit versions. Bump the
-      # trailing number when the build commands below change.
-      - name: Cached native engine
-        id: engine-cache
-        uses: actions/cache@v6
-        with:
-          path: dist/engine
-          key: engine-${{ runner.os }}-${{ hashFiles('engine/**') }}-cuda12.8.1-vulkan-sdk-1
-      - name: Vulkan SDK
-        if: steps.engine-cache.outputs.cache-hit != 'true'
-        run: |
-          wget -qO- https://packages.lunarg.com/lunarg-signing-key-pub.asc > /etc/apt/trusted.gpg.d/lunarg.asc
-          wget -qO /etc/apt/sources.list.d/lunarg-vulkan-jammy.list https://packages.lunarg.com/vulkan/lunarg-vulkan-jammy.list
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends vulkan-sdk
-      - name: Native engine (CPU variants, Vulkan, CUDA)
-        if: steps.engine-cache.outputs.cache-hit != 'true'
-        run: |
-          cmake -S engine -B build/engine -DCMAKE_BUILD_TYPE=Release -DVR_VULKAN=ON -DVR_CUDA=ON -DVR_CPU_ALL_VARIANTS=ON
-          # Makefiles treat a bare --parallel as unlimited jobs, and that many
-          # CUDA compiles at once exhaust the runner's memory.
-          cmake --build build/engine --parallel "$(nproc)"
-          cmake --install build/engine --prefix dist/engine
-      - name: Client
-        run: cargo build --release -p verbarelay-client
-      - name: Package
-        run: scripts/package-client.sh "${{ needs.meta.outputs.label }}" target/release/verbarelay-client dist/engine/lib /usr/local/cuda/lib64 dist/release
-      - uses: actions/upload-artifact@v7
-        with:
-          name: client-linux
-          path: dist/release/*.zip
-
-  client-linux-arm:
-    name: Client (Linux ARM)
-    needs: meta
-    # GitHub's hosted ARM runner (24.04 ships glslc; free for public repos). No CUDA: the
-    # package holds the CPU and Vulkan backends only.
-    runs-on: ubuntu-24.04-arm
-    env:
-      VERBARELAY_CHANNEL: ${{ needs.meta.outputs.channel }}
+      PHONARELAY_CHANNEL: ${{ needs.meta.outputs.channel }}
     steps:
       - name: Build dependencies
         run: |
           sudo apt-get update
+          # wxdragon builds wxWidgets with CMake, its build script downloads over
+          # native-tls, and it generates its FFI bindings with bindgen.
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            git curl wget ca-certificates build-essential pkg-config python3-pip zip zstd \
-            libgtk-3-dev libssl-dev libclang-dev gnupg libvulkan-dev glslc spirv-headers
-          pip3 install "cmake>=3.28"
-          # ggml's ARMv9.2 CPU variant needs the SME feature flag, which GCC 13
-          # (the 24.04 default) rejects.
-          sudo -S -p '' apt-get install -y --no-install-recommends gcc-14 g++-14
-          echo "CC=gcc-14" >> "$GITHUB_ENV"
-          echo "CXX=g++-14" >> "$GITHUB_ENV"
+            build-essential pkg-config python3-pip zip libgtk-3-dev libssl-dev libclang-dev
+          pip3 install --user "cmake>=3.28"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -214,32 +140,31 @@ jobs:
         uses: actions/cache@v6
         with:
           path: dist/engine
-          key: engine-${{ runner.os }}-arm64-${{ hashFiles('engine/**') }}-vulkan-gcc14-1
-      - name: Native engine (CPU variants, Vulkan)
+          key: engine-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('engine/**') }}-1
+      - name: Native engine
         if: steps.engine-cache.outputs.cache-hit != 'true'
         run: |
-          export PATH="$HOME/.local/bin:$PATH"
-          cmake -S engine -B build/engine -DCMAKE_BUILD_TYPE=Release -DVR_VULKAN=ON -DVR_CUDA=OFF -DVR_CPU_ALL_VARIANTS=ON
+          cmake -S engine -B build/engine -DCMAKE_BUILD_TYPE=Release
           cmake --build build/engine --parallel "$(nproc)"
           cmake --install build/engine --prefix dist/engine
       - name: Client
-        run: cargo build --release -p verbarelay-client
+        run: cargo build --release -p phonarelay-client
       - name: Package
-        run: scripts/package-client.sh "${{ needs.meta.outputs.label }}" target/release/verbarelay-client dist/engine/lib "" dist/release
+        run: scripts/package-client.sh "${{ needs.meta.outputs.label }}" target/release/phonarelay-client dist/engine/lib dist/release
       - uses: actions/upload-artifact@v7
         with:
-          name: client-linux-arm
+          name: client-linux-${{ matrix.arch }}
           path: dist/release/*.zip
 
   client-macos:
     name: Client (macOS)
     needs: meta
-    # Apple Silicon: the engine runs on Metal with the Accelerate/BLAS fallback.
+    # Apple Silicon only: onnxruntime no longer ships libraries for Intel Macs.
     # Build on the newest image but keep the minimum macOS version fixed, so a runner
     # upgrade does not silently raise what the client requires.
     runs-on: macos-latest
     env:
-      VERBARELAY_CHANNEL: ${{ needs.meta.outputs.channel }}
+      PHONARELAY_CHANNEL: ${{ needs.meta.outputs.channel }}
       MACOSX_DEPLOYMENT_TARGET: "14.0"
     steps:
       - uses: actions/checkout@v7
@@ -252,17 +177,17 @@ jobs:
         uses: actions/cache@v6
         with:
           path: dist/engine
-          key: engine-${{ runner.os }}-arm64-${{ hashFiles('engine/**') }}-metal-2
-      - name: Native engine (Metal)
+          key: engine-${{ runner.os }}-arm64-${{ hashFiles('engine/**') }}-1
+      - name: Native engine
         if: steps.engine-cache.outputs.cache-hit != 'true'
         run: |
-          cmake -S engine -B build/engine -DCMAKE_BUILD_TYPE=Release -DVR_CPU_ALL_VARIANTS=OFF -DGGML_METAL=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0
+          cmake -S engine -B build/engine -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0
           cmake --build build/engine --parallel
           cmake --install build/engine --prefix dist/engine
       - name: Client
-        run: cargo build --release -p verbarelay-client
+        run: cargo build --release -p phonarelay-client
       - name: Package
-        run: scripts/package-client-macos.sh "${{ needs.meta.outputs.label }}" target/release/verbarelay-client dist/engine/lib dist/release
+        run: scripts/package-client-macos.sh "${{ needs.meta.outputs.label }}" target/release/phonarelay-client dist/engine/lib dist/release
       - uses: actions/upload-artifact@v7
         with:
           name: client-macos
@@ -279,12 +204,12 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build
-        run: cargo build --release -p verbarelay-server
+        run: cargo build --release -p phonarelay-server
       - name: Package
         run: |
-          name="verbarelay-server-${{ needs.meta.outputs.label }}-linux-x86_64"
+          name="phonarelay-server-${{ needs.meta.outputs.label }}-linux-x86_64"
           mkdir -p "dist/$name"
-          cp target/release/verbarelay-server config/server.example.toml packaging/systemd/verbarelay-server.service LICENSE README.md "dist/$name/"
+          cp target/release/phonarelay-server config/server.example.toml packaging/systemd/phonarelay-server.service LICENSE THIRD-PARTY-NOTICES.md README.md "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
       - uses: actions/upload-artifact@v7
         with:
@@ -293,7 +218,7 @@ jobs:
 
   publish:
     name: Sign and publish
-    needs: [meta, client-windows, client-linux, client-linux-arm, client-macos, server-linux]
+    needs: [meta, client-windows, client-linux, client-macos, server-linux]
     # Skipped until the signing key is configured (see the header of this file).
     if: vars.MINISIGN2_PUBLIC_KEY != '' || vars.MINISIGN_PUBLIC_KEY != ''
     runs-on: ubuntu-latest
@@ -306,8 +231,8 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
-      # Lets clients skip the engine and CUDA archives when their files did not
-      # change (see the script's header).
+      # Lets clients skip the engine archive when its files did not change
+      # (see the script's header).
       - name: Package manifests
         run: python3 scripts/release-manifest.py artifacts "$LABEL"
       - name: Sign
@@ -338,10 +263,10 @@ jobs:
           # SLH-DSA key and .minisig for an Ed25519 key.
           sign() {
             printf '%s\n' "$1" > "$RUNNER_TEMP/release.key"
-            for file in artifacts/*.zip artifacts/*.tar.gz artifacts/verbarelay-manifest-*.json; do
+            for file in artifacts/*.zip artifacts/*.tar.gz artifacts/phonarelay-manifest-*.json; do
               # minisign reads the password from stdin when it is not a terminal.
               printf '%s\n' "$2" |
-                "$minisign" -S -s "$RUNNER_TEMP/release.key" -m "$file" -t "VerbaRelay $LABEL $(basename "$file")"
+                "$minisign" -S -s "$RUNNER_TEMP/release.key" -m "$file" -t "PhonaRelay $LABEL $(basename "$file")"
             done
             rm -f "$RUNNER_TEMP/release.key"
           }
@@ -356,7 +281,7 @@ jobs:
         if: needs.meta.outputs.channel == 'stable'
         run: |
           gh release create "v$LABEL" artifacts/* \
-            --title "VerbaRelay $LABEL" \
+            --title "PhonaRelay $LABEL" \
             --generate-notes \
             --verify-tag
       - name: Development build

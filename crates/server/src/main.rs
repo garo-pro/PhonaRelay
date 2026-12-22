@@ -1,19 +1,21 @@
-//! VerbaRelay server: distributes transcription jobs to peer devices.
+//! PhonaRelay server: distributes text-to-speech jobs to peer devices.
 
 mod api;
 mod app;
-mod audio;
 mod auth;
+mod catalog;
 mod config;
 mod db;
-mod formats;
+mod encode;
 mod kept;
+mod library;
 mod logging;
 mod openai;
 mod peers;
 mod rate_limit;
 mod scheduler;
 mod stats;
+mod text;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -25,22 +27,29 @@ use clap::{Parser, Subcommand};
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::catalog::Catalog;
 use crate::config::ServerConfig;
 use crate::db::Db;
+use crate::library::Library;
+
+/// How often the voice directory is looked at.
+const VOICE_SCAN_INTERVAL: Duration = Duration::from_secs(10);
+/// Pause before a failed voice download is tried again.
+const VOICE_RETRY_INTERVAL: Duration = Duration::from_secs(300);
 
 #[derive(Parser)]
 #[command(
-    name = "verbarelay-server",
+    name = "phonarelay-server",
     version,
-    about = "Distributes audio transcription jobs to VerbaRelay peers"
+    about = "Distributes text-to-speech jobs to PhonaRelay peers"
 )]
 struct Cli {
     /// Path of the configuration file.
     #[arg(
         short,
         long,
-        env = "VERBARELAY_CONFIG",
-        default_value = "/etc/verbarelay/server.toml",
+        env = "PHONARELAY_CONFIG",
+        default_value = "/etc/phonarelay/server.toml",
         global = true
     )]
     config: PathBuf,
@@ -61,10 +70,13 @@ enum Command {
     CheckConfig,
     /// Read a password from the terminal and print its Argon2 hash for `master_password_hash`.
     HashPassword,
+    /// Manage the voices the server hands to its peers.
+    #[command(subcommand)]
+    Voices(VoicesCommand),
     /// Manage enrolled peers.
     #[command(subcommand)]
     Peers(PeersCommand),
-    /// Manage API tokens for callers that submit audio.
+    /// Manage API tokens for callers that submit text.
     #[command(subcommand)]
     Tokens(TokensCommand),
     /// Show statistics.
@@ -75,6 +87,28 @@ enum Command {
         /// Print JSON instead of text.
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum VoicesCommand {
+    /// List the voices the server has.
+    List,
+    /// List the voices of the public Piper collection.
+    Available {
+        /// Only voices whose name or language contains this, e.g. "de" or "French".
+        filter: Option<String>,
+    },
+    /// Download voices from the public Piper collection. A running server and its
+    /// peers pick them up by themselves.
+    Add {
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
+    /// Delete voices. The peers delete them too.
+    Remove {
+        #[arg(required = true)]
+        names: Vec<String>,
     },
 }
 
@@ -138,18 +172,11 @@ fn main() -> anyhow::Result<()> {
                     "disabled (use a reverse proxy)"
                 }
             );
+            println!("Voice directory: {}", config.voice_dir().display());
+            println!("Default voice: {}", config.voices.default);
             println!(
-                "Model: {} ({})",
-                config.models.default,
-                if config.models.enforce {
-                    "enforced"
-                } else {
-                    "peers choose"
-                }
-            );
-            println!(
-                "Requests may override the model: {}",
-                if config.models.allow_request_override {
+                "Requests may choose a voice: {}",
+                if config.voices.allow_request_override {
                     "yes"
                 } else {
                     "no"
@@ -168,6 +195,11 @@ fn main() -> anyhow::Result<()> {
             }
             println!("{}", auth::hash_password(&password)?);
             Ok(())
+        }
+        Command::Voices(command) => {
+            logging::init_cli();
+            let config = ServerConfig::load(&cli.config)?;
+            tokio::runtime::Runtime::new()?.block_on(manage_voices(&config, command))
         }
         Command::Peers(command) => {
             logging::init_cli();
@@ -190,7 +222,7 @@ fn main() -> anyhow::Result<()> {
             match command {
                 TokensCommand::Create { name, expires_days } => {
                     let id = Uuid::new_v4();
-                    let token = auth::generate_token(verbarelay_protocol::API_TOKEN_PREFIX);
+                    let token = auth::generate_token(phonarelay_protocol::API_TOKEN_PREFIX);
                     let expires = expires_days.map(|d| db::now() + i64::from(d) * 86_400);
                     db.insert_api_token(id, &name, &auth::hash_token(&token), expires)?;
                     println!("Token for {name} (id {id}):");
@@ -201,7 +233,7 @@ fn main() -> anyhow::Result<()> {
                 TokensCommand::List => {
                     let tokens = db.list_api_tokens()?;
                     if tokens.is_empty() {
-                        println!("No API tokens. Create one with: verbarelay-server tokens create <name>");
+                        println!("No API tokens. Create one with: phonarelay-server tokens create <name>");
                     }
                     for t in tokens {
                         let state = if t.revoked {
@@ -248,6 +280,131 @@ fn main() -> anyhow::Result<()> {
     }
 }
 
+async fn manage_voices(config: &ServerConfig, command: VoicesCommand) -> anyhow::Result<()> {
+    match command {
+        VoicesCommand::List => {
+            let library = Library::open(config.voice_dir(), config.voices.clone())?;
+            let voices = library.voices();
+            if voices.is_empty() {
+                println!("No voices in {}.", library.dir().display());
+                println!("Add one with: phonarelay-server voices add <name>");
+            }
+            let default = library.default_voice().map(|v| v.spec.name.clone());
+            for v in voices {
+                let mark = if default.as_ref() == Some(&v.spec.name) {
+                    " (default)"
+                } else {
+                    ""
+                };
+                println!("{}{mark}", v.spec.name);
+                println!("  Language: {} ({})", v.language_name, v.language);
+                if !v.quality.is_empty() {
+                    println!("  Quality: {}", v.quality);
+                }
+                println!("  Speakers: {}", v.num_speakers);
+                println!("  Size: {} MB", v.spec.total_size().div_ceil(1_000_000));
+            }
+        }
+        VoicesCommand::Available { filter } => {
+            let catalog = Catalog::fetch().await?;
+            let filter = filter.unwrap_or_default().to_lowercase();
+            let mut count = 0;
+            for (name, v) in &catalog.voices {
+                let language = format!("{}, {}", v.language.name_english, v.language.country_english);
+                // A short filter is a language code: "de" must not find "Sweden".
+                let matches = if filter.len() <= 2 {
+                    v.language.code.to_lowercase().starts_with(&filter)
+                } else {
+                    name.to_lowercase().contains(&filter) || language.to_lowercase().contains(&filter)
+                };
+                if matches {
+                    count += 1;
+                    let speakers = if v.num_speakers == 1 {
+                        "1 speaker".to_string()
+                    } else {
+                        format!("{} speakers", v.num_speakers)
+                    };
+                    println!("{name}: {language}, {}, {speakers}, {} MB", v.quality, v.size_mb());
+                }
+            }
+            println!("{count} voices. Add one with: phonarelay-server voices add <name>");
+        }
+        VoicesCommand::Add { names } => {
+            let dir = config.voice_dir();
+            std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+            let catalog = Catalog::fetch().await?;
+            for name in names {
+                println!("Downloading {name}...");
+                let name = catalog.install(&name, &dir).await?;
+                println!(
+                    "Added {name}. Check {name}.MODEL_CARD in {} for its licence.",
+                    dir.display()
+                );
+            }
+            println!("A running server offers new voices within seconds.");
+        }
+        VoicesCommand::Remove { names } => {
+            let library = Library::open(config.voice_dir(), config.voices.clone())?;
+            for name in names {
+                let Some(voice) = library.voices().into_iter().find(|v| v.spec.name == name) else {
+                    bail!("there is no voice named '{name}'");
+                };
+                std::fs::remove_file(&voice.model_path)?;
+                std::fs::remove_file(&voice.config_path)?;
+                let _ = std::fs::remove_file(library.dir().join(format!("{name}.MODEL_CARD")));
+                println!("Removed {name}.");
+                if config.voices.install.contains(&name) {
+                    println!(
+                        "It is still listed under `install` in the configuration, so the server downloads it again."
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Keeps the library in step with the directory and tells the peers about changes.
+async fn watch_voices(state: app::SharedState) {
+    let mut tick = tokio::time::interval(VOICE_SCAN_INTERVAL);
+    loop {
+        tick.tick().await;
+        let library = state.library.clone();
+        match tokio::task::spawn_blocking(move || library.refresh()).await {
+            Ok(Ok(true)) => state.scheduler.voices_changed(),
+            Ok(Ok(false)) => {}
+            Ok(Err(e)) => warn!("reading the voice directory failed: {e:#}"),
+            Err(e) => warn!("reading the voice directory failed: {e}"),
+        }
+    }
+}
+
+/// Downloads the configured voices that are missing.
+async fn install_voices(state: app::SharedState) {
+    let wanted = &state.config.voices.install;
+    loop {
+        let missing: Vec<&String> = wanted.iter().filter(|n| state.library.find(n).is_none()).collect();
+        if missing.is_empty() {
+            return;
+        }
+        let result = async {
+            let catalog = Catalog::fetch().await?;
+            for name in missing {
+                info!(voice = %name, "downloading voice");
+                catalog.install(name, state.library.dir()).await?;
+            }
+            anyhow::Ok(())
+        };
+        match result.await {
+            Ok(()) => return,
+            Err(e) => {
+                warn!("downloading voices failed, trying again in five minutes: {e:#}");
+                tokio::time::sleep(VOICE_RETRY_INTERVAL).await;
+            }
+        }
+    }
+}
+
 fn open_db(config_path: &std::path::Path) -> anyhow::Result<Db> {
     let config = ServerConfig::load(config_path)?;
     Db::open(&config.database_path())
@@ -263,7 +420,7 @@ fn list_peers(db: &Db) -> anyhow::Result<()> {
         println!("  Id: {}", p.id);
         println!("  Device: {} via {}", p.accelerator, p.backend);
         println!(
-            "  Transcription score: {}",
+            "  Speech score: {}",
             p.score.map_or_else(|| "not measured yet".into(), |s| format!("{s:.1}"))
         );
         println!("  Last seen: {}", stats::format_time(p.last_seen));
@@ -285,9 +442,12 @@ async fn serve(config: ServerConfig) -> anyhow::Result<()> {
     let config = Arc::new(config);
     let db = Arc::new(Db::open(&config.database_path())?);
     db.close_dangling_sessions()?;
-    let scheduler = scheduler::Scheduler::new(config.clone(), db.clone());
+    let library = Arc::new(Library::open(config.voice_dir(), config.voices.clone())?);
+    let scheduler = scheduler::Scheduler::new(config.clone(), db.clone(), library.clone());
     tokio::spawn(scheduler.clone().run());
-    let state = app::AppState::new(config.clone(), db.clone(), scheduler);
+    let state = app::AppState::new(config.clone(), db.clone(), scheduler, library);
+    tokio::spawn(watch_voices(state.clone()));
+    tokio::spawn(install_voices(state.clone()));
 
     // Housekeeping: expire peer tokens and trim rate limiter memory.
     let housekeeping = state.clone();
@@ -310,12 +470,7 @@ async fn serve(config: ServerConfig) -> anyhow::Result<()> {
 
     let router = app::router(state).into_make_service_with_connect_info::<SocketAddr>();
     let addr = config.server.bind;
-    let policy = if config.models.enforce {
-        "enforced"
-    } else {
-        "chosen by peers"
-    };
-    info!(%addr, model = %config.models.default, policy, version = env!("CARGO_PKG_VERSION"), "starting VerbaRelay server");
+    info!(%addr, voice = %config.voices.default, version = env!("CARGO_PKG_VERSION"), "starting PhonaRelay server");
 
     let handle = axum_server::Handle::new();
     let shutdown = handle.clone();

@@ -1,16 +1,17 @@
 //! First-run setup shared by the setup window and the terminal setup:
-//! hardware detection with a short speed probe, enrollment with the master
-//! password and the optional CUDA download.
+//! hardware detection, enrollment with the master password and a short speed test
+//! with a voice of the server.
 
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use verbarelay_protocol::messages::{Backend, EnrollRequest, EnrollResponse};
-use verbarelay_protocol::models;
+use phonarelay_protocol::messages::{Backend, EnrollRequest, EnrollResponse};
 
 use crate::config::{ClientConfig, Credentials, Paths, normalize_server_url};
 use crate::detect::{self, BackendOption};
-use crate::models::ModelStore;
+use crate::engine::EngineDevice;
+use crate::voices::{VoiceServer, VoiceStore};
+use crate::worker::Compute;
 
 /// Result of the hardware detection.
 #[derive(Debug, Clone)]
@@ -19,70 +20,76 @@ pub struct Detection {
     pub note: Option<String>,
 }
 
-/// Detects devices and, if `probe` is set, measures every backend that works
-/// without a download using the tiny model (about 75 MB, downloaded once).
-pub async fn detect(paths: &Paths, probe: bool, progress: &(dyn Fn(String) + Sync)) -> Detection {
-    progress("Looking for graphics cards...".into());
-    let (devices, mut note) = match crate::worker::detect_devices().await {
+/// Finds the backends this machine can use.
+pub async fn detect() -> Detection {
+    let (devices, note) = match crate::worker::detect_devices().await {
         Ok(d) => (d, None),
         Err(e) => (
             Vec::new(),
             Some(format!("Device detection failed ({e:#}); only the CPU is offered.")),
         ),
     };
-    let cuda_installed = crate::packages::cuda_installed(&paths.install_dir);
-    let mut measured = Vec::new();
-    if probe {
-        let candidates: Vec<Backend> = detect::backend_options(&devices, cuda_installed, &[])
-            .into_iter()
-            .filter(|o| !o.needs_download)
-            .map(|o| o.backend)
-            .collect();
-        if candidates.len() > 1 {
-            match probe_speeds(paths, &candidates, progress).await {
-                Ok(m) => measured = m,
-                Err(e) => note = Some(format!("The speed test was skipped: {e:#}")),
-            }
-        }
+    Detection {
+        options: detect::backend_options(&devices),
+        note,
     }
-    let options = detect::backend_options(&devices, cuda_installed, &measured);
-    progress("Detection finished.".into());
-    Detection { options, note }
 }
 
-async fn probe_speeds(
+/// Speaks a text with every backend and returns the fastest one.
+async fn fastest_backend(
     paths: &Paths,
-    backends: &[Backend],
+    config: &ClientConfig,
     progress: &(dyn Fn(String) + Sync),
-) -> anyhow::Result<Vec<(Backend, f64)>> {
-    let spec = models::find(models::PROBE_MODEL).context("probe model missing from catalog")?;
-    let store = ModelStore::new(paths.models_dir.clone());
-    if !store.has(&spec) {
-        progress("Downloading a small test model (75 MB) to compare speeds...".into());
+) -> anyhow::Result<Backend> {
+    let devices: Vec<EngineDevice> = crate::worker::detect_devices().await?;
+    let candidates = detect::backends(&devices);
+    if candidates.len() < 2 {
+        return Ok(Backend::Cpu);
     }
-    let client = crate::net::download_client()?;
-    let path = store.ensure(&client, &spec).await?;
-    let mut results = Vec::new();
-    for &backend in backends {
+    let server = VoiceServer::new(config)?;
+    let voice = server
+        .benchmark_voice()
+        .await?
+        .context("the server has no voices yet")?;
+    let store = VoiceStore::new(paths.voices_dir.clone());
+    if !store.has(&voice) {
+        progress(format!(
+            "Downloading the voice {} ({} MB)...",
+            voice.name,
+            voice.total_size().div_ceil(1_000_000)
+        ));
+        store.ensure(&server, &voice).await?;
+    }
+    let mut best: Option<(Backend, f64)> = None;
+    for backend in candidates {
         progress(format!("Measuring the speed of {}...", backend.display_name()));
-        match tokio::time::timeout(
-            Duration::from_secs(180),
-            crate::benchmark::run(&path, &spec.name, backend, 0),
-        )
-        .await
-        {
-            Ok(Ok(result)) => results.push((backend, result.speed())),
-            Ok(Err(e)) => tracing::warn!(%backend, "probe failed: {e:#}"),
-            Err(_) => tracing::warn!(%backend, "probe timed out"),
+        let compute = Compute {
+            backend,
+            device: detect::best_gpu(&devices).map_or(0, |d| d.index),
+            threads: config.threads,
+        };
+        match tokio::time::timeout(Duration::from_secs(180), crate::benchmark::run(compute, &store, &voice)).await {
+            Ok(Ok(result)) => {
+                let speed = result.speed();
+                progress(format!("{}: {speed:.0} times real time.", backend.display_name()));
+                if best.is_none_or(|(_, s)| speed > s) {
+                    best = Some((backend, speed));
+                }
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(%backend, "speed test failed: {e:#}");
+                progress(format!("{} does not work here: {e:#}", backend.display_name()));
+            }
+            Err(_) => progress(format!("{} is too slow.", backend.display_name())),
         }
     }
-    Ok(results)
+    best.map(|(backend, _)| backend).context("no backend worked")
 }
 
 /// Exchanges the master password for a token.
 pub async fn enroll(config: &ClientConfig, master_password: &str, public_key: &str) -> anyhow::Result<EnrollResponse> {
     let client = crate::net::server_client(config)?;
-    let url = format!("{}{}", config.base_url()?, verbarelay_protocol::PEER_ENROLL_PATH);
+    let url = format!("{}{}", config.base_url()?, phonarelay_protocol::PEER_ENROLL_PATH);
     let request = EnrollRequest {
         master_password: master_password.to_string(),
         name: config.device_name.clone(),
@@ -117,11 +124,12 @@ pub struct SetupInput {
     pub server_url: String,
     pub master_password: String,
     pub device_name: String,
-    pub backend: Backend,
+    /// `None` measures and picks the fastest.
+    pub backend: Option<Backend>,
     pub allow_insecure: bool,
 }
 
-/// Enrolls, installs the CUDA package if needed and saves the configuration.
+/// Enrolls, picks the backend if asked to and saves the configuration.
 pub async fn complete(
     paths: &Paths,
     input: SetupInput,
@@ -136,27 +144,33 @@ pub async fn complete(
     let mut config = ClientConfig::load_optional(&paths.config_file)
         .ok()
         .flatten()
-        .unwrap_or_else(|| ClientConfig::new(url.clone(), name.to_string(), input.backend));
+        .unwrap_or_else(|| ClientConfig::new(url.clone(), name.to_string(), Backend::Cpu));
     config.server_url = url;
     config.device_name = name.to_string();
-    config.backend = input.backend;
+    config.backend = input.backend.unwrap_or(Backend::Cpu);
     config.allow_insecure = input.allow_insecure;
     config.credentials = None;
 
     progress("Connecting to the server...".into());
     let keys = paths.regenerate_keypair()?;
-    let public_key = verbarelay_protocol::crypto::encode_key(&keys.public_bytes());
+    let public_key = phonarelay_protocol::crypto::encode_key(&keys.public_bytes());
     let response = enroll(&config, &input.master_password, &public_key).await?;
     config.credentials = Some(Credentials {
         peer_id: response.peer_id,
         token: response.token,
     });
 
-    if input.backend == Backend::Cuda && !crate::packages::cuda_installed(&paths.install_dir) {
-        progress("Downloading the CUDA runtime. This can take a few minutes...".into());
-        crate::packages::install_cuda(&paths.install_dir, &paths.data_dir)
-            .await
-            .context("installing the CUDA package failed")?;
+    // Save first: the device is connected even if the speed test is interrupted.
+    config.save(&paths.config_file)?;
+
+    if input.backend.is_none() {
+        match fastest_backend(paths, &config, progress).await {
+            Ok(backend) => {
+                config.backend = backend;
+                progress(format!("Using {}.", backend.display_name()));
+            }
+            Err(e) => progress(format!("The speed test was skipped ({e:#}); using the CPU.")),
+        }
     }
     config.save(&paths.config_file)?;
     progress("Setup complete.".into());
@@ -185,14 +199,13 @@ pub fn run_terminal(paths: &Paths) -> anyhow::Result<Option<ClientConfig>> {
         })
     };
 
-    println!("VerbaRelay client setup");
-    let server_url = ask("Server address (for example https://transcribe.example.com:8443)", "")?;
+    println!("PhonaRelay client setup");
+    let server_url = ask("Server address (for example https://speech.example.com:8444)", "")?;
     let (hostname, _, _, _) = detect::host_info();
     let device_name = ask("Device name", &hostname)?;
     let master_password = rpassword::prompt_password("Master password: ")?;
 
-    println!("Detecting hardware and measuring speed. This takes a minute...");
-    let detection = runtime.block_on(detect(paths, true, &|msg| println!("  {msg}")));
+    let detection = runtime.block_on(detect());
     if let Some(note) = &detection.note {
         println!("{note}");
     }
@@ -200,8 +213,7 @@ pub fn run_terminal(paths: &Paths) -> anyhow::Result<Option<ClientConfig>> {
     for (i, option) in detection.options.iter().enumerate() {
         println!("  {}. {}", i + 1, option.label());
     }
-    let default_index = detection.options.iter().position(|o| o.recommended).unwrap_or(0) + 1;
-    let choice = ask("Choose a number", &default_index.to_string())?;
+    let choice = ask("Choose a number", "1")?;
     let index: usize = choice.parse().context("enter one of the numbers")?;
     let option = detection
         .options

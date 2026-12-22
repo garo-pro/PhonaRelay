@@ -1,39 +1,40 @@
 //! Jobs that outlive their connection.
 //!
-//! A `POST /api/v1/transcriptions` with a `VerbaRelay-Job-Id: <uuid>` header, the id chosen
+//! A `POST /api/v1/speech` with a `PhonaRelay-Job-Id: <uuid>` header, the id chosen
 //! by the caller, asks the server to keep the job: it runs to the end even when the caller
 //! disconnects, and its events and result stay available for an hour after it ends. A
-//! phone can hand the upload to its system's background transfer service, leave the app or
+//! phone can hand the request to its system's background transfer service, leave the app or
 //! lock the screen, and collect the result later:
 //!
-//! - `GET /api/v1/transcriptions/{id}` answers with the job's state, and the transcript
-//!   once it is done. With `?wait=true` it answers when the job has ended, sending a space
+//! - `GET /api/v1/speech/{id}` answers with the job's state, and details of
+//!   the audio once it is done. With `?wait=true` it answers when the job has ended, sending a space
 //!   every 15 seconds until then so the connection stays alive; it also waits for a job
-//!   whose upload is still on its way.
-//! - `GET /api/v1/transcriptions/{id}/events` is the event stream of `stream=true`, from
+//!   whose request is still on its way.
+//! - `GET /api/v1/speech/{id}/audio` is the audio, also with `?wait=true`.
+//! - `GET /api/v1/speech/{id}/events` reports the progress as Server-Sent Events, from
 //!   the beginning, then live.
-//! - `DELETE /api/v1/transcriptions/{id}` stops it, since disconnecting no longer does.
+//! - `DELETE /api/v1/speech/{id}` stops it, since disconnecting no longer does.
 //!
-//! Sending the same id again (a retried upload) never starts a second job: the request is
+//! Sending the same id again (a retried request) never starts a second job: the request is
 //! answered from the job that is already there.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use axum::body::Bytes;
 use axum::http::HeaderMap;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 use crate::app::ApiError;
-use crate::formats::FinalTranscript;
 use crate::scheduler::Job;
 
-pub const JOB_ID_HEADER: &str = "verbarelay-job-id";
+pub const JOB_ID_HEADER: &str = "phonarelay-job-id";
 /// How long a finished job's events and result are kept.
 pub const KEEP_FOR: Duration = Duration::from_secs(3600);
-/// How long a waiting request waits for a job whose upload hasn't arrived yet.
+/// How long a waiting request waits for a job whose request hasn't arrived yet.
 pub const ARRIVAL_WAIT: Duration = Duration::from_secs(3600);
 pub const STOPPED: &str = "the job was stopped";
 
@@ -47,7 +48,19 @@ pub fn job_id(headers: &HeaderMap) -> Result<Option<Uuid>, ApiError> {
         .ok()
         .and_then(|v| Uuid::parse_str(v.trim()).ok())
         .map(Some)
-        .ok_or_else(|| ApiError::bad_request("the VerbaRelay-Job-Id header must be a UUID"))
+        .ok_or_else(|| ApiError::bad_request("the PhonaRelay-Job-Id header must be a UUID"))
+}
+
+/// Most audio kept of finished jobs; beyond it the oldest are forgotten early.
+const KEEP_BYTES: usize = 1 << 30;
+
+/// The audio of a finished job, ready to be sent.
+#[derive(Debug, Clone)]
+pub struct KeptAudio {
+    /// Duration, voice and so on, for `GET /api/v1/speech/{id}`.
+    pub details: Value,
+    pub content_type: String,
+    pub audio: Bytes,
 }
 
 /// Every kept job, by the caller's id.
@@ -127,6 +140,15 @@ impl KeptJobs {
 
     fn purge(jobs: &mut HashMap<Uuid, Arc<KeptJob>>) {
         jobs.retain(|_, job| !job.expired());
+        let mut finished: Vec<(Instant, usize, Uuid)> = jobs.values().filter_map(|j| j.size()).collect();
+        finished.sort_by_key(|(ended, ..)| std::cmp::Reverse(*ended));
+        let mut total = 0;
+        for (_, size, id) in finished {
+            total += size;
+            if total > KEEP_BYTES {
+                jobs.remove(&id);
+            }
+        }
     }
 }
 
@@ -144,14 +166,14 @@ pub struct KeptJob {
 #[derive(Default)]
 struct KeptState {
     events: Vec<(&'static str, Value)>,
-    outcome: Option<Result<FinalTranscript, String>>,
+    outcome: Option<Result<KeptAudio, String>>,
     ended: Option<Instant>,
 }
 
-/// Where a job is, as `GET /api/v1/transcriptions/{id}` reports it.
+/// Where a job is, as `GET /api/v1/speech/{id}` reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
-    /// The upload arrived; no computer has started yet.
+    /// The request arrived; no computer has started yet.
     Queued,
     Running,
     Done,
@@ -181,7 +203,7 @@ impl KeptJob {
     }
 
     /// Remembers the scheduler's job, so `stop` can reach it. Not after the end: the job
-    /// holds the decoded audio, which must not stay in memory for the hour that follows.
+    /// holds text and audio, which must not stay in memory for the hour that follows.
     pub fn set_job(&self, job: Arc<Job>) {
         let state = self.state.lock().unwrap();
         if state.ended.is_none() {
@@ -198,17 +220,18 @@ impl KeptJob {
         match job {
             // Failing it (not only cancelling) resolves its outcome, which ends this.
             Some(job) => job.fail(STOPPED.to_string()),
-            // Still being decoded: end it here; the job is then never queued.
+            // Not queued yet: end it here; the job is then never queued.
             None => self.end(Err(STOPPED.to_string())),
         }
         true
     }
 
+    #[cfg(test)]
     pub fn has_ended(&self) -> bool {
         self.state.lock().unwrap().ended.is_some()
     }
 
-    /// Adds an event of the `stream=true` kind.
+    /// Adds a progress event.
     pub fn push(&self, name: &'static str, data: Value) {
         let count = {
             let mut state = self.state.lock().unwrap();
@@ -222,14 +245,14 @@ impl KeptJob {
     }
 
     /// Ends the job, with a final `done` or `error` event. Only the first call counts.
-    pub fn end(&self, outcome: Result<FinalTranscript, String>) {
+    pub fn end(&self, outcome: Result<KeptAudio, String>) {
         let count = {
             let mut state = self.state.lock().unwrap();
             if state.ended.is_some() {
                 return;
             }
             let event = match &outcome {
-                Ok(t) => ("done", serde_json::to_value(t).unwrap_or_default()),
+                Ok(a) => ("done", a.details.clone()),
                 Err(e) => ("error", json!({ "error": e })),
             };
             state.events.push(event);
@@ -252,17 +275,32 @@ impl KeptJob {
         }
     }
 
-    /// The answer of `GET /api/v1/transcriptions/{id}`.
+    /// The answer of `GET /api/v1/speech/{id}`.
     pub fn summary(&self) -> Value {
         let status = self.status();
         let state = self.state.lock().unwrap();
         let mut value = json!({ "id": self.id, "status": status.name() });
         match &state.outcome {
-            Some(Ok(t)) => value["transcript"] = serde_json::to_value(t).unwrap_or_default(),
+            Some(Ok(a)) => value["speech"] = a.details.clone(),
             Some(Err(e)) => value["error"] = json!(e),
             None => {}
         }
         value
+    }
+
+    /// The audio, once the job has ended.
+    pub fn audio(&self) -> Option<Result<KeptAudio, String>> {
+        self.state.lock().unwrap().outcome.clone()
+    }
+
+    /// When the job ended and how much audio it holds.
+    fn size(&self) -> Option<(Instant, usize, Uuid)> {
+        let state = self.state.lock().unwrap();
+        let size = match &state.outcome {
+            Some(Ok(a)) => a.audio.len(),
+            _ => 0,
+        };
+        state.ended.map(|ended| (ended, size, self.id))
     }
 
     /// The events from `index` on, and whether the job has ended.
@@ -305,8 +343,12 @@ impl KeptJob {
 mod tests {
     use super::*;
 
-    fn transcript() -> FinalTranscript {
-        FinalTranscript::new(Uuid::nil(), vec![], "de".into(), None, 1000, 1, vec![])
+    fn audio() -> KeptAudio {
+        KeptAudio {
+            details: json!({ "voice": "tiny" }),
+            content_type: "audio/wav".into(),
+            audio: Bytes::from_static(b"RIFF"),
+        }
     }
 
     #[test]
@@ -316,7 +358,7 @@ mod tests {
         let id = Uuid::new_v4();
         let (job, new) = jobs.register(mine, id).unwrap();
         assert!(new);
-        // A retried upload gets the same job.
+        // A retried request gets the same job.
         let (again, new) = jobs.register(mine, id).unwrap();
         assert!(!new && Arc::ptr_eq(&job, &again));
         assert!(jobs.register(other, id).is_err());
@@ -332,13 +374,13 @@ mod tests {
         assert_eq!(job.status(), Status::Queued);
         job.push("assigned", json!({ "part": 0, "peer": "desk" }));
         assert_eq!(job.status(), Status::Running);
-        job.end(Ok(transcript()));
+        job.end(Ok(audio()));
         job.end(Err("too late".into()));
-        job.push("segment", json!({}));
+        job.push("part_done", json!({}));
         assert_eq!(job.status(), Status::Done);
         let summary = job.summary();
         assert_eq!(summary["status"], "done");
-        assert_eq!(summary["transcript"]["language"], "de");
+        assert_eq!(summary["speech"]["voice"], "tiny");
         let (events, ended) = job.events_from(0);
         let names: Vec<_> = events.iter().map(|(n, _)| *n).collect();
         assert_eq!(names, ["queued", "assigned", "done"]);
@@ -362,15 +404,32 @@ mod tests {
         let token = Uuid::new_v4();
         let (old, recent, running) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         jobs.register(token, old).unwrap().0.end_at(Instant::now() - KEEP_FOR);
-        jobs.register(token, recent).unwrap().0.end(Ok(transcript()));
+        jobs.register(token, recent).unwrap().0.end(Ok(audio()));
         jobs.register(token, running).unwrap();
         assert!(jobs.find(token, old).is_none());
         assert!(jobs.find(token, recent).is_some());
         assert!(jobs.find(token, running).is_some());
     }
 
+    #[test]
+    fn the_oldest_audio_goes_first_when_there_is_too_much() {
+        let jobs = KeptJobs::default();
+        let token = Uuid::new_v4();
+        let big = KeptAudio {
+            audio: Bytes::from(vec![0; KEEP_BYTES / 2 + 1]),
+            ..audio()
+        };
+        let (old, new) = (Uuid::new_v4(), Uuid::new_v4());
+        let job = jobs.register(token, old).unwrap().0;
+        job.end(Ok(big.clone()));
+        job.end_at(Instant::now() - Duration::from_secs(60));
+        jobs.register(token, new).unwrap().0.end(Ok(big));
+        assert!(jobs.find(token, new).is_some());
+        assert!(jobs.find(token, old).is_none());
+    }
+
     #[tokio::test]
-    async fn a_waiting_request_sees_the_upload_arrive() {
+    async fn a_waiting_request_sees_the_request_arrive() {
         let jobs = Arc::new(KeptJobs::default());
         let (token, id) = (Uuid::new_v4(), Uuid::new_v4());
         let waiter = {
@@ -397,7 +456,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         job.push("queued", json!({}));
         assert!(!follower.is_finished());
-        job.end(Ok(transcript()));
+        job.end(Ok(audio()));
         tokio::time::timeout(Duration::from_secs(5), follower)
             .await
             .unwrap()
