@@ -2,9 +2,13 @@
 //!
 //! Nothing here is user-editable: the specs are compiled into the binary and
 //! rendered to 16-bit mono PCM on demand. Each note is a small additive voice
-//! (a handful of partials with their own exponential decays), the notes are
-//! summed, run through a few early-reflection taps for some air, normalized to
+//! (a handful of partials with their own exponential decays) that can slide
+//! into its pitch, the notes are summed, run through a few early-reflection taps for some air, normalized to
 //! the tone's level and faded out at the end so nothing clicks.
+//!
+//! The sounds are deliberately unlike VerbaRelay's short marimba blips, so the
+//! two clients can be told apart by ear on one machine: here the voice is
+//! rounder and lower, slides like speech, and moves at a slower pace.
 //!
 //! Playback is best effort: without a sound device (a headless service, say)
 //! nothing plays and nothing fails. On Windows the tone goes to `PlaySoundW`
@@ -164,6 +168,8 @@ struct Note {
     /// Time constant of the fundamental's exponential decay, in seconds.
     decay: f32,
     gain: f32,
+    /// Semitones away from `midi` at the onset; the pitch slides into the note.
+    bend: f32,
 }
 
 struct Spec {
@@ -175,101 +181,101 @@ struct Spec {
     level: f32,
 }
 
-/// Short synthetic blip: the marimba-like 1:4:10 overtones die quickly.
-const BLIP: &[Partial] = &[
+/// Rounded, hum-like voice: close harmonics that fade almost together.
+const HUM: &[Partial] = &[
     Partial {
         ratio: 1.0,
         amp: 1.0,
         decay: 1.0,
     },
     Partial {
-        ratio: 3.93,
-        amp: 0.22,
-        decay: 0.3,
+        ratio: 2.0,
+        amp: 0.45,
+        decay: 0.8,
     },
     Partial {
-        ratio: 9.8,
-        amp: 0.05,
-        decay: 0.12,
+        ratio: 3.0,
+        amp: 0.2,
+        decay: 0.6,
+    },
+    Partial {
+        ratio: 5.0,
+        amp: 0.08,
+        decay: 0.35,
     },
 ];
 
-const fn note(at: f32, midi: f32, decay: f32, gain: f32) -> Note {
-    Note { at, midi, decay, gain }
+const fn note(at: f32, midi: f32, decay: f32, gain: f32, bend: f32) -> Note {
+    Note {
+        at,
+        midi,
+        decay,
+        gain,
+        bend,
+    }
 }
 
-// Rising C major arpeggio up to the octave.
+// "Hel-lo there": up a fifth, then settling on the major third.
 const STARTUP: Spec = Spec {
-    timbre: BLIP,
+    timbre: HUM,
     notes: &[
-        note(0.00, 72.0, 0.08, 0.85),
-        note(0.07, 76.0, 0.08, 0.85),
-        note(0.14, 79.0, 0.08, 0.90),
-        note(0.21, 84.0, 0.14, 1.00),
+        note(0.00, 62.0, 0.11, 0.85, -2.0),
+        note(0.20, 69.0, 0.09, 0.90, 0.0),
+        note(0.32, 66.0, 0.20, 1.00, 1.0),
     ],
-    length: 0.7,
+    length: 0.95,
     level: 0.30,
 };
 
-// A rising fourth: "something's available".
+// The same note twice, the second one lifting like a question.
 const UPDATE_FOUND: Spec = Spec {
-    timbre: BLIP,
-    notes: &[note(0.00, 81.0, 0.08, 0.85), note(0.09, 86.0, 0.12, 1.00)],
-    length: 0.5,
-    level: 0.28,
-};
-
-// G major triad going up: "ready".
-const UPDATE_DOWNLOADED: Spec = Spec {
-    timbre: BLIP,
-    notes: &[
-        note(0.00, 79.0, 0.07, 0.85),
-        note(0.07, 83.0, 0.07, 0.85),
-        note(0.14, 86.0, 0.14, 1.00),
-    ],
-    length: 0.6,
-    level: 0.28,
-};
-
-// Down a fourth and back up: going away and coming back.
-const RESTART: Spec = Spec {
-    timbre: BLIP,
-    notes: &[
-        note(0.00, 79.0, 0.07, 0.90),
-        note(0.08, 74.0, 0.07, 0.85),
-        note(0.22, 74.0, 0.07, 0.85),
-        note(0.30, 79.0, 0.12, 1.00),
-    ],
-    length: 0.7,
-    level: 0.28,
-};
-
-// The startup arpeggio in reverse, settling low.
-const SHUTDOWN: Spec = Spec {
-    timbre: BLIP,
-    notes: &[
-        note(0.00, 84.0, 0.08, 0.90),
-        note(0.07, 79.0, 0.08, 0.85),
-        note(0.14, 76.0, 0.08, 0.85),
-        note(0.21, 72.0, 0.16, 1.00),
-    ],
+    timbre: HUM,
+    notes: &[note(0.00, 67.0, 0.08, 0.85, 0.0), note(0.18, 69.0, 0.18, 1.00, -4.0)],
     length: 0.75,
+    level: 0.28,
+};
+
+// Two repeated notes and a step up: "it is here".
+const UPDATE_DOWNLOADED: Spec = Spec {
+    timbre: HUM,
+    notes: &[
+        note(0.00, 66.0, 0.06, 0.80, 0.0),
+        note(0.12, 66.0, 0.06, 0.80, 0.0),
+        note(0.30, 74.0, 0.20, 1.00, -1.0),
+    ],
+    length: 0.9,
+    level: 0.28,
+};
+
+// One long slide down, then one back up.
+const RESTART: Spec = Spec {
+    timbre: HUM,
+    notes: &[note(0.00, 62.0, 0.12, 0.90, 7.0), note(0.34, 69.0, 0.16, 1.00, -7.0)],
+    length: 0.95,
+    level: 0.28,
+};
+
+// "Good-bye": two falling notes, the last one sagging.
+const SHUTDOWN: Spec = Spec {
+    timbre: HUM,
+    notes: &[note(0.00, 69.0, 0.11, 0.90, 0.0), note(0.24, 62.0, 0.24, 1.00, 3.0)],
+    length: 1.05,
     level: 0.30,
 };
 
-// Single quiet tick.
+// A quiet upward "mm?".
 const JOB_RECEIVED: Spec = Spec {
-    timbre: BLIP,
-    notes: &[note(0.00, 88.0, 0.08, 1.00)],
-    length: 0.30,
+    timbre: HUM,
+    notes: &[note(0.00, 69.0, 0.09, 1.00, -5.0)],
+    length: 0.35,
     level: 0.22,
 };
 
-// Two quick ticks up a fifth: "done".
+// A falling "mm-hm": "done".
 const JOB_FINISHED: Spec = Spec {
-    timbre: BLIP,
-    notes: &[note(0.00, 84.0, 0.07, 0.85), note(0.07, 91.0, 0.10, 1.00)],
-    length: 0.40,
+    timbre: HUM,
+    notes: &[note(0.00, 74.0, 0.05, 0.85, 0.0), note(0.12, 69.0, 0.12, 1.00, 0.0)],
+    length: 0.55,
     level: 0.22,
 };
 
@@ -277,6 +283,8 @@ const JOB_FINISHED: Spec = Spec {
 const REFLECTIONS: &[(f32, f32)] = &[(0.023, 0.16), (0.037, 0.12), (0.053, 0.09), (0.079, 0.06)];
 const ATTACK: f32 = 0.004;
 const FADE_OUT: f32 = 0.04;
+/// Time constant of a note's slide into its pitch, in seconds.
+const GLIDE: f32 = 0.05;
 
 /// Renders a tone to samples in [-1, 1] at [`SAMPLE_RATE`].
 pub fn render(tone: Tone) -> Vec<f32> {
@@ -288,6 +296,8 @@ pub fn render(tone: Tone) -> Vec<f32> {
     for note in spec.notes {
         let freq = 440.0 * 2f32.powf((note.midi - 69.0) / 12.0);
         let start = (note.at * rate) as usize;
+        // Cycles of the fundamental so far, accumulated because the pitch slides.
+        let mut cycles = 0.0f32;
         for (i, sample) in dry.iter_mut().enumerate().skip(start) {
             let t = (i - start) as f32 / rate;
             let attack = if t < ATTACK {
@@ -302,8 +312,10 @@ pub fn render(tone: Tone) -> Vec<f32> {
                     continue;
                 }
                 let env = (-t / (note.decay * p.decay)).exp();
-                v += p.amp * env * (std::f32::consts::TAU * f * t).sin();
+                v += p.amp * env * (std::f32::consts::TAU * p.ratio * cycles).sin();
             }
+            let slide = 2f32.powf(note.bend * (-t / GLIDE).exp() / 12.0);
+            cycles += freq * slide / rate;
             *sample += note.gain * attack * v;
         }
     }
