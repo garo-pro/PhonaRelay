@@ -21,12 +21,18 @@ endfunction()
 # Let the engine choose the execution provider and the number of threads.
 patch(libpiper/src/piper.cpp
     "#include <espeak-ng/speak_lib.h>"
-    "#include <espeak-ng/speak_lib.h>\n\nvoid pr_configure_session(Ort::SessionOptions & options);")
+    "#include <espeak-ng/speak_lib.h>\n\nvoid pr_configure_session(Ort::SessionOptions & options);\nbool pr_initialize_espeak(const char * data_path);")
 patch(libpiper/src/piper.cpp
     "  synth->session_options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);"
     "  synth->session_options.SetExecutionMode(ORT_SEQUENTIAL);\n  pr_configure_session(synth->session_options);")
 
-# espeak-ng is global. Unloading one voice must not break the other loaded voices.
+# espeak-ng is global. Initializing it again frees phoneme data that is still in use:
+# the next text sounds wrong or the process crashes.
+patch(libpiper/src/piper.cpp
+    "      espeak_Initialize(AUDIO_OUTPUT_SYNCHRONOUS, 0, final_espeak_data_path,\n                        0) < 0) {"
+    "      !pr_initialize_espeak(final_espeak_data_path)) {")
+
+# For the same reason, unloading one voice leaves espeak-ng to the others.
 patch(libpiper/src/piper.cpp
     "    espeak_Terminate();"
     "    // espeak-ng stays initialized for the other voices.")

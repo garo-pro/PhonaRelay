@@ -4,6 +4,7 @@
 
 #include "piper.h"
 
+#include <espeak-ng/speak_lib.h>
 #include <onnxruntime_cxx_api.h>
 
 #include <algorithm>
@@ -127,6 +128,15 @@ void pr_configure_session(Ort::SessionOptions & options) {
         Ort::ThrowOnError(dml->SessionOptionsAppendExecutionProvider_DML(options, g_session_config.device));
     }
 #endif
+}
+
+// Called from piper.cpp for every voice, but espeak-ng is only initialized once.
+bool pr_initialize_espeak(const char * data_path) {
+    static bool ready = false;
+    if (!ready) {
+        ready = espeak_Initialize(AUDIO_OUTPUT_SYNCHRONOUS, 0, data_path, 0) >= 0;
+    }
+    return ready;
 }
 
 extern "C" {
