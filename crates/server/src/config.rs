@@ -232,7 +232,7 @@ fn default_burst() -> u32 {
     30
 }
 fn default_active_jobs() -> u32 {
-    4
+    16
 }
 fn default_enroll_rpm() -> u32 {
     5

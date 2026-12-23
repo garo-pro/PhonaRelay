@@ -95,8 +95,9 @@ max_parts = 8
 requests_per_minute = 120
 # Requests an API token may send in a short burst.
 burst = 30
-# Jobs per API token that may be queued or running at the same time.
-max_active_jobs_per_token = 4
+# Jobs per API token that may be queued or running at the same time. Programs that send
+# every sentence by itself need several.
+max_active_jobs_per_token = 16
 # Enrollment attempts per minute and client address (protects the master password).
 enroll_attempts_per_minute = 5
 
