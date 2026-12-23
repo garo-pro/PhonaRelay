@@ -118,7 +118,7 @@ Your own voices work too: copy `<name>.onnx` and `<name>.onnx.json` into the voi
 
 1. Extract `phonarelay-client-<version>-windows-x86_64.zip` into a folder you can write to, for example `%LOCALAPPDATA%\Programs\phonarelay`.
 2. Start `phonarelay-client.exe`. The setup window asks for the server address, the master password and the device name. It then downloads the server's benchmark voice, measures the CPU and the graphics card and keeps the faster one, unless you choose one yourself.
-3. From then on the client runs in the background and starts with Windows. Its tray icon shows whether it is connected or speaking; its menu opens the settings, checks for updates right away and exits the client. Starting the executable again also opens the settings window.
+3. From then on the client runs in the background and starts with Windows. Its tray icon shows whether it is connected or speaking. Clicking it, or pressing Enter or Space on it, opens the settings; its menu (right click or the context menu key) also checks for updates right away and exits the client. Starting the executable again also opens the settings window.
 
 The windows use native controls with labelled fields and are fully usable with screen readers such as NVDA.
 
