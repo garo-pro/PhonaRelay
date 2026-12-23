@@ -21,10 +21,15 @@ endfunction()
 # Let the engine choose the execution provider and the number of threads.
 patch(libpiper/src/piper.cpp
     "#include <espeak-ng/speak_lib.h>"
-    "#include <espeak-ng/speak_lib.h>\n\nvoid pr_configure_session(Ort::SessionOptions & options);\nbool pr_initialize_espeak(const char * data_path);")
+    "#include <espeak-ng/speak_lib.h>\n\nvoid pr_configure_session(Ort::SessionOptions & options);\nbool pr_has_split_model();\nbool pr_initialize_espeak(const char * data_path);")
 patch(libpiper/src/piper.cpp
     "  synth->session_options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);"
     "  synth->session_options.SetExecutionMode(ORT_SEQUENTIAL);\n  pr_configure_session(synth->session_options);")
+
+# The engine has its own sessions for a voice whose model is split.
+patch(libpiper/src/piper.cpp
+    "#if !defined(WIN32)\n  const auto *model_path_ort = model_path;"
+    "  if (pr_has_split_model()) {\n    return synth;\n  }\n\n#if !defined(WIN32)\n  const auto *model_path_ort = model_path;")
 
 # espeak-ng is global. Initializing it again frees phoneme data that is still in use:
 # the next text sounds wrong or the process crashes.

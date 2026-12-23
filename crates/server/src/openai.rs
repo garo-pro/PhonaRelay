@@ -10,6 +10,7 @@
 //! the model names. Served only with `[openai] enabled = true`.
 
 use std::convert::Infallible;
+use std::sync::Arc;
 use std::time::Instant;
 
 use axum::Json;
@@ -182,7 +183,7 @@ pub async fn speech(
 
     // `speech.audio.delta` events with base64 audio, then `speech.audio.done`.
     let chars = handle.job.text_chars;
-    let audio = ReceiverStream::new(api::encode_live(context, handle, encoder)).map(move |item| match item {
+    let audio = ReceiverStream::new(api::encode_live(Arc::new(context), handle, encoder)).map(move |item| match item {
         Ok(bytes) => {
             let audio = base64::engine::general_purpose::STANDARD.encode(&bytes);
             json!({ "type": "speech.audio.delta", "audio": audio })

@@ -189,6 +189,7 @@ async fn run_peer(app: SharedState, peer: PeerRow, public_key: [u8; 32], socket:
         device,
         voices,
         busy,
+        coded_audio,
     }) = hello
     else {
         debug!(peer = %peer.id, "connection closed before hello");
@@ -220,7 +221,9 @@ async fn run_peer(app: SharedState, peer: PeerRow, public_key: [u8; 32], socket:
     };
 
     let (tx, mut rx) = mpsc::channel::<Outbound>(16);
-    let conn = Arc::new(PeerConn::new(peer.id, peer.name.clone(), public_key, tx.clone()));
+    let mut conn = PeerConn::new(peer.id, peer.name.clone(), public_key, tx.clone());
+    conn.coded_audio = coded_audio;
+    let conn = Arc::new(conn);
     let accelerator = device.accelerator.clone();
     let benchmark = app
         .scheduler

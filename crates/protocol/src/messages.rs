@@ -2,9 +2,11 @@
 //!
 //! Flow of one job:
 //!
-//! 1. server -> peer: [`ServerMessage::Offer`] ("are you there and free?")
-//! 2. peer -> server: [`PeerMessage::OfferReply`] (accept or decline)
-//! 3. server -> peer: [`ServerMessage::Text`] (what to say, encrypted)
+//! 1. server -> peer: [`ServerMessage::Offer`] ("are you there and free?"), and right
+//!    behind it [`ServerMessage::Text`] (what to say, encrypted), without waiting for the
+//!    answer in between
+//! 2. peer -> server: [`PeerMessage::OfferReply`]. A peer that declines ignores the text
+//! 3. with an accepted offer, the peer starts to speak
 //! 4. peer -> server: any number of binary audio frames ([`crate::frames`])
 //! 5. peer -> server: [`PeerMessage::JobFinished`] or [`PeerMessage::JobFailed`]
 //!
@@ -151,6 +153,10 @@ pub enum PeerMessage {
         /// Model hashes of the voices available on disk.
         voices: Vec<String>,
         busy: bool,
+        /// The peer can send audio as [`crate::speech::encode_audio`] prepares it. Peers
+        /// older than this field cannot.
+        #[serde(default)]
+        coded_audio: bool,
     },
     /// The set of voices on disk changed (download finished or voice removed).
     Voices { voices: Vec<String> },
@@ -203,7 +209,7 @@ pub enum ServerMessage {
         /// Length of the text in characters.
         text_chars: u64,
     },
-    /// The text of an accepted job.
+    /// The text of the job that was just offered.
     Text {
         job_id: Uuid,
         /// Server's ephemeral X25519 public key (URL-safe base64).
@@ -246,6 +252,13 @@ mod tests {
         assert!(json.contains("\"type\":\"offer_reply\""));
         let back: PeerMessage = serde_json::from_str(&json).unwrap();
         assert!(matches!(back, PeerMessage::OfferReply { accept: true, .. }));
+    }
+
+    #[test]
+    fn hello_of_older_peers_still_parses() {
+        let json = r#"{"type":"hello","protocol_version":1,"client_version":"0.1.0","device":{"hostname":"h","os":"o","arch":"a","cpu_name":"c","cpu_threads":8,"memory_total":0,"gpus":[],"backend":"cpu","accelerator":"c"},"voices":[],"busy":false}"#;
+        let hello: PeerMessage = serde_json::from_str(json).unwrap();
+        assert!(matches!(hello, PeerMessage::Hello { coded_audio: false, .. }));
     }
 
     #[test]

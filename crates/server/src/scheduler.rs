@@ -4,8 +4,9 @@
 //! jobs are split into work items (one per part) and queued. The dispatcher hands
 //! each item to the free peer with the highest speech score:
 //!
-//! 1. it sends an offer and waits for the peer to accept ("are you there?"),
-//! 2. encrypts the text for exactly this peer and sends it,
+//! 1. it sends an offer ("are you there?") and, encrypted for exactly this peer, the
+//!    text right behind it: waiting for the answer first would cost a round trip,
+//! 2. moves on to another peer unless this one accepts,
 //! 3. collects the audio and puts the parts together in order,
 //! 4. retries on another peer if the peer declines, times out or disconnects.
 //!
@@ -22,7 +23,7 @@ use phonarelay_protocol::messages::{
     BenchmarkRequest, BenchmarkResult, DECLINE_BUSY, DECLINE_VOICE_MISSING, DeviceInfo, ServerMessage, decode_sealed,
     encode_sealed,
 };
-use phonarelay_protocol::speech::{SpeechOptions, SpeechResult, SpeechTask, duration_ms};
+use phonarelay_protocol::speech::{self, SpeechOptions, SpeechResult, SpeechTask, duration_ms};
 use phonarelay_protocol::voices::VoiceSpec;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -30,11 +31,16 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::config::ServerConfig;
-use crate::db::{Db, PartRecord};
+use crate::db::{Db, PartRecord, Write};
 use crate::library::Library;
 
 /// How long a peer that declined with "busy" is skipped.
 const BUSY_COOLDOWN: Duration = Duration::from_secs(2);
+
+/// The same for a peer that finished a job just before. It is not really busy: older
+/// clients reported a job as done slightly before they were free again themselves.
+const FINISHING_COOLDOWN: Duration = Duration::from_millis(15);
+const FINISHING: Duration = Duration::from_millis(500);
 
 /// Something to send to a peer's WebSocket.
 #[derive(Debug)]
@@ -62,6 +68,8 @@ pub enum PartEvent {
 pub struct ActiveJob {
     keys: Arc<SessionKeys>,
     last_seq: Mutex<Option<u32>>,
+    /// The peer sends its audio with a format byte, see [`speech::encode_audio`].
+    coded: bool,
     events: mpsc::UnboundedSender<PartEvent>,
 }
 
@@ -72,6 +80,8 @@ pub struct PeerConn {
     pub public_key: [u8; 32],
     pub tx: mpsc::Sender<Outbound>,
     pub closed: CancellationToken,
+    /// The peer can send compressed audio.
+    pub coded_audio: bool,
     pending_offers: Mutex<HashMap<Uuid, oneshot::Sender<OfferAnswer>>>,
     active: Mutex<HashMap<Uuid, Arc<ActiveJob>>>,
 }
@@ -101,17 +111,20 @@ impl PeerConn {
             public_key,
             tx,
             closed: CancellationToken::new(),
+            coded_audio: false,
             pending_offers: Mutex::new(HashMap::new()),
             active: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Sends an offer and waits for the answer.
-    async fn offer(&self, msg: ServerMessage, job_id: Uuid, timeout: Duration) -> Option<OfferAnswer> {
+    /// Sends an offer with the text behind it and waits for the answer.
+    async fn offer(&self, messages: [ServerMessage; 2], job_id: Uuid, timeout: Duration) -> Option<OfferAnswer> {
         let (tx, rx) = oneshot::channel();
         self.pending_offers.lock().unwrap().insert(job_id, tx);
         let answer = async {
-            self.tx.send(Outbound::Json(msg)).await.ok()?;
+            for message in messages {
+                self.tx.send(Outbound::Json(message)).await.ok()?;
+            }
             tokio::select! {
                 answer = rx => answer.ok(),
                 () = self.closed.cancelled() => None,
@@ -182,7 +195,16 @@ impl PeerConn {
                 return Err(e);
             }
         };
-        let _ = job.events.send(PartEvent::Audio(bytes_to_pcm(&plain)));
+        let pcm = if job.coded {
+            speech::decode_audio(&plain)
+        } else {
+            Some(bytes_to_pcm(&plain))
+        };
+        let Some(pcm) = pcm else {
+            self.handle_failed(chunk.job_id, "invalid audio: unknown format".into(), true);
+            return Err(ResultError::Frame);
+        };
+        let _ = job.events.send(PartEvent::Audio(pcm));
         Ok(())
     }
 
@@ -298,6 +320,19 @@ impl PeerFilter {
     }
 }
 
+/// Where the time of a job went, for the caller's `Server-Timing` header.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Timings {
+    /// From the request to the offer: waiting for a free peer.
+    pub queue: Option<Duration>,
+    /// From the offer to the first audio.
+    pub first_audio: Option<Duration>,
+    /// From the offer to the end of the audio.
+    pub peer: Option<Duration>,
+    /// The part of `peer` that the peer itself needed to speak. The rest is the network.
+    pub engine: Option<Duration>,
+}
+
 /// What to say and how.
 #[derive(Debug, Clone)]
 pub struct JobSpec {
@@ -325,6 +360,7 @@ pub struct Job {
     events: mpsc::UnboundedSender<JobEvent>,
     outcome: Mutex<Option<oneshot::Sender<Outcome>>>,
     first_assigned: Mutex<Option<Instant>>,
+    timings: Mutex<Timings>,
 }
 
 /// Handles the caller keeps for a submitted job.
@@ -355,6 +391,7 @@ impl Job {
             events: events_tx,
             outcome: Mutex::new(Some(outcome_tx)),
             first_assigned: Mutex::new(None),
+            timings: Mutex::new(Timings::default()),
         });
         JobHandle {
             job,
@@ -373,6 +410,11 @@ impl Job {
             .lock()
             .unwrap()
             .map(|t| t.duration_since(self.created))
+    }
+
+    /// Where the time went so far. Of a split job, the part that took longest counts.
+    pub fn timings(&self) -> Timings {
+        *self.timings.lock().unwrap()
     }
 
     fn mark_assigned(&self, part: usize, peer: &str) {
@@ -509,6 +551,8 @@ struct PeerSlot {
     busy: bool,
     /// The peer said it is busy (benchmark); ask again after this.
     busy_until: Option<Instant>,
+    /// When the last job of the peer ended.
+    released: Option<Instant>,
     assigned: Option<Uuid>,
 }
 
@@ -595,6 +639,7 @@ impl Scheduler {
             voices: voices.into_iter().collect(),
             busy,
             busy_until: None,
+            released: None,
             assigned: None,
         };
         let old = self.state.lock().unwrap().peers.insert(conn.id, slot);
@@ -742,15 +787,16 @@ impl Scheduler {
     /// Runs the dispatcher forever.
     pub async fn run(self: Arc<Self>) {
         loop {
-            self.dispatch_once();
+            let pause = self.dispatch_once();
             tokio::select! {
                 () = self.wake.notified() => {}
-                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                () = tokio::time::sleep(pause) => {}
             }
         }
     }
 
-    fn dispatch_once(self: &Arc<Self>) {
+    /// Hands out what can be handed out. Returns when to look again if nothing happens.
+    fn dispatch_once(self: &Arc<Self>) -> Duration {
         let queue_timeout = Duration::from_secs(self.config.scheduling.queue_timeout_secs);
         let mut state = self.state.lock().unwrap();
         let mut index = 0;
@@ -787,6 +833,18 @@ impl Scheduler {
             }
             index += 1;
         }
+        let longest = Duration::from_secs(1);
+        if state.queue.is_empty() {
+            return longest;
+        }
+        // Peers that said they are busy are free again without any other sign.
+        let now = Instant::now();
+        state
+            .peers
+            .values()
+            .filter_map(|s| s.busy_until?.checked_duration_since(now))
+            .min()
+            .map_or(longest, |wait| wait.min(longest) + Duration::from_millis(1))
     }
 
     /// A job restricted to certain peers cannot proceed once all of them declined
@@ -866,6 +924,7 @@ impl Scheduler {
             && slot.assigned == Some(item.key)
         {
             slot.assigned = None;
+            slot.released = Some(Instant::now());
         }
         drop(state);
         self.wake.notify_one();
@@ -878,7 +937,8 @@ impl Scheduler {
 
     fn mark_busy(&self, peer_id: Uuid) {
         if let Some(slot) = self.state.lock().unwrap().peers.get_mut(&peer_id) {
-            slot.busy_until = Some(Instant::now() + BUSY_COOLDOWN);
+            let finishing = slot.released.is_some_and(|t| t.elapsed() < FINISHING);
+            slot.busy_until = Some(Instant::now() + if finishing { FINISHING_COOLDOWN } else { BUSY_COOLDOWN });
         }
     }
 
@@ -907,9 +967,11 @@ impl Scheduler {
             slot.score = Some(score);
             score
         };
-        if let Err(e) = self.db.update_peer_score(peer_id, score, voice) {
-            warn!("storing score failed: {e:#}");
-        }
+        self.db.later(Write::Score {
+            peer: peer_id,
+            score,
+            voice: voice.to_string(),
+        });
     }
 
     async fn run_item(self: Arc<Self>, item: Arc<WorkItem>, conn: Arc<PeerConn>) {
@@ -929,20 +991,32 @@ impl Scheduler {
             error: None,
         };
 
-        // 1. Offer: "are you there and free?"
-        let offer_started = Instant::now();
-        let offer = ServerMessage::Offer {
-            job_id: wire_id,
-            voice: job.voice.clone(),
-            text_chars,
+        let (messages, events) = match self.compose(&item, &conn, wire_id) {
+            Ok(composed) => composed,
+            Err(e) => {
+                record.error = Some(e.to_string());
+                self.finish_record(record);
+                self.release(conn.id, &item);
+                job.fail(format!("speaking failed: {e}"));
+                return;
+            }
         };
+
+        // 1. Offer: "are you there and free?", with the text right behind it.
+        let offer_started = Instant::now();
+        job.timings
+            .lock()
+            .unwrap()
+            .queue
+            .get_or_insert_with(|| item.enqueued_at.elapsed());
         let timeout = Duration::from_secs(self.config.scheduling.offer_timeout_secs);
-        let answer = conn.offer(offer, wire_id, timeout).await;
+        let answer = conn.offer(messages, wire_id, timeout).await;
         record.offer_ms = Some(offer_started.elapsed().as_millis() as u64);
 
         match answer {
             Some(OfferAnswer { accept: true, .. }) => {}
             Some(OfferAnswer { reason, .. }) => {
+                conn.unregister(wire_id);
                 let reason = reason.unwrap_or_default();
                 debug!(peer = %conn.name, %reason, "offer declined");
                 if reason == DECLINE_VOICE_MISSING {
@@ -956,13 +1030,18 @@ impl Scheduler {
                 *item.last_error.lock().unwrap() = Some(format!("{} declined the job ({reason})", conn.name));
                 record.status = "declined";
                 record.error = Some(reason);
-                self.finish_record(&record);
+                self.finish_record(record);
                 self.release(conn.id, &item);
                 self.requeue(item);
                 return;
             }
             None => {
                 info!(peer = %conn.name, "peer did not answer the offer in time");
+                conn.unregister(wire_id);
+                // It has the text, and must not speak it late.
+                let _ = conn
+                    .tx
+                    .try_send(Outbound::Json(ServerMessage::Cancel { job_id: wire_id }));
                 *item.last_error.lock().unwrap() = Some(format!("{} did not answer the offer in time", conn.name));
                 if job.peers.requires() {
                     // A slow answer is no refusal: ask the required peer again after a pause.
@@ -971,13 +1050,14 @@ impl Scheduler {
                     item.tried.lock().unwrap().insert(conn.id);
                 }
                 record.status = "offer_timeout";
-                self.finish_record(&record);
+                self.finish_record(record);
                 self.release(conn.id, &item);
                 self.requeue(item);
                 return;
             }
         }
         if job.is_done() {
+            conn.unregister(wire_id);
             let _ = conn
                 .tx
                 .try_send(Outbound::Json(ServerMessage::Cancel { job_id: wire_id }));
@@ -987,7 +1067,7 @@ impl Scheduler {
         job.mark_assigned(item.part, &conn.name);
         info!(job = %job.id, part = item.part, peer = %conn.name, text_chars, "job part assigned");
 
-        let outcome = self.speak(&item, &conn, wire_id).await;
+        let outcome = self.collect(&item, &conn, wire_id, offer_started, events).await;
 
         conn.unregister(wire_id);
         match outcome {
@@ -997,20 +1077,29 @@ impl Scheduler {
                 record.first_audio_ms = result.first_audio_ms;
                 let audio_ms = duration_ms(result.sample_count, result.sample_rate);
                 record.audio_ms = audio_ms;
-                self.finish_record(&record);
-                self.update_score_from_job(conn.id, &job.voice.name, audio_ms, result.processing_ms);
+                {
+                    let mut timings = job.timings.lock().unwrap();
+                    let peer = offer_started.elapsed();
+                    if timings.peer.is_none_or(|p| p < peer) {
+                        timings.peer = Some(peer);
+                        timings.engine = Some(Duration::from_millis(result.processing_ms));
+                    }
+                }
+                // The caller and the next job come first, the statistics after them.
                 job.complete_part(item.part, audio_ms);
                 self.release(conn.id, &item);
+                self.finish_record(record);
+                self.update_score_from_job(conn.id, &job.voice.name, audio_ms, result.processing_ms);
             }
             Err(ItemFailure::Cancelled) => {
                 record.status = "cancelled";
-                self.finish_record(&record);
+                self.finish_record(record);
                 self.release(conn.id, &item);
             }
             Err(ItemFailure::Failed { error, retryable }) => {
                 warn!(job = %job.id, part = item.part, peer = %conn.name, %error, retryable, "job part failed");
                 record.error = Some(error.clone());
-                self.finish_record(&record);
+                self.finish_record(record);
                 let attempts = item.attempts.fetch_add(1, Ordering::SeqCst) + 1;
                 let retry = retryable && attempts < self.config.scheduling.max_attempts;
                 // A required peer gets its retries too; others move on to the next peer.
@@ -1028,42 +1117,61 @@ impl Scheduler {
         }
     }
 
-    /// Sends the text of a part to a peer and collects the audio.
-    async fn speak(&self, item: &WorkItem, conn: &Arc<PeerConn>, wire_id: Uuid) -> Result<SpeechResult, ItemFailure> {
+    /// Prepares an attempt: the offer, the text encrypted for this peer, and where the
+    /// peer's audio will arrive.
+    fn compose(
+        &self,
+        item: &WorkItem,
+        conn: &PeerConn,
+        wire_id: Uuid,
+    ) -> anyhow::Result<([ServerMessage; 2], mpsc::UnboundedReceiver<PartEvent>)> {
         let job = &item.job;
-        let failed = |error: String| ItemFailure::Failed { error, retryable: true };
-        let disconnected = || failed("peer disconnected".into());
-
-        // 2. Encrypt the text for this peer.
-        let (ephemeral, keys) = crypto::create_session(conn.public_key, wire_id).map_err(|e| failed(e.to_string()))?;
+        let (ephemeral, keys) = crypto::create_session(conn.public_key, wire_id)?;
         let task = SpeechTask {
             text: job.parts[item.part].clone(),
             options: job.options.clone(),
+            stream: job.stream,
+            coded_audio: conn.coded_audio,
         };
-        let json = zeroize::Zeroizing::new(serde_json::to_vec(&task).map_err(|e| failed(e.to_string()))?);
-        let sealed = keys.seal_text(0, true, &json).map_err(|e| failed(e.to_string()))?;
-        let message = ServerMessage::Text {
+        let json = zeroize::Zeroizing::new(serde_json::to_vec(&task)?);
+        let sealed = keys.seal_text(0, true, &json)?;
+        let offer = ServerMessage::Offer {
+            job_id: wire_id,
+            voice: job.voice.clone(),
+            text_chars: job.parts[item.part].chars().count() as u64,
+        };
+        let text = ServerMessage::Text {
             job_id: wire_id,
             ephemeral_public_key: crypto::encode_key(&ephemeral),
             sealed: encode_sealed(&sealed),
         };
-        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
         conn.register(
             wire_id,
             Arc::new(ActiveJob {
                 keys: Arc::new(keys),
                 last_seq: Mutex::new(None),
+                coded: conn.coded_audio,
                 events: events_tx,
             }),
         );
-        job.begin_part(item.part);
-        conn.tx
-            .send(Outbound::Json(message))
-            .await
-            .map_err(|_| disconnected())?;
+        Ok(([offer, text], events_rx))
+    }
 
-        // 3. Collect the audio. A peer that gets stuck stops sending long before any
-        //    limit for the whole part could tell.
+    /// Collects the audio of an accepted part. A peer that gets stuck stops sending long
+    /// before any limit for the whole part could tell.
+    async fn collect(
+        &self,
+        item: &WorkItem,
+        conn: &Arc<PeerConn>,
+        wire_id: Uuid,
+        started: Instant,
+        mut events_rx: mpsc::UnboundedReceiver<PartEvent>,
+    ) -> Result<SpeechResult, ItemFailure> {
+        let job = &item.job;
+        let failed = |error: String| ItemFailure::Failed { error, retryable: true };
+        let disconnected = || failed("peer disconnected".into());
+        job.begin_part(item.part);
         let stall = Duration::from_secs(self.config.scheduling.stall_timeout_secs);
         let rate = u64::from(job.voice.sample_rate);
         let pace = f64::from(job.options.length_scale.unwrap_or(1.0).max(1.0));
@@ -1088,6 +1196,11 @@ impl Scheduler {
                             return Err(failed("the peer sent far more audio than the text can have".into()));
                         }
                         deadline = tokio::time::Instant::now() + stall;
+                        job.timings
+                            .lock()
+                            .unwrap()
+                            .first_audio
+                            .get_or_insert_with(|| started.elapsed());
                         job.add_audio(item.part, pcm);
                     }
                     Some(PartEvent::Finished(result)) => {
@@ -1115,10 +1228,8 @@ impl Scheduler {
         }
     }
 
-    fn finish_record(&self, record: &PartRecord) {
-        if let Err(e) = self.db.record_part(record) {
-            warn!("storing job part statistics failed: {e:#}");
-        }
+    fn finish_record(&self, record: PartRecord) {
+        self.db.later(Write::Part(record));
     }
 }
 
@@ -1187,14 +1298,20 @@ mod tests {
         score: f64,
         accept: bool,
     ) -> (Arc<PeerConn>, tokio::task::JoinHandle<u32>) {
+        spawn_fake_peer_with(scheduler, score, accept, false)
+    }
+
+    fn spawn_fake_peer_with(
+        scheduler: &Arc<Scheduler>,
+        score: f64,
+        accept: bool,
+        coded_audio: bool,
+    ) -> (Arc<PeerConn>, tokio::task::JoinHandle<u32>) {
         let keys = PeerKeypair::generate();
         let (tx, mut rx) = mpsc::channel(64);
-        let conn = Arc::new(PeerConn::new(
-            Uuid::new_v4(),
-            format!("peer-{score}"),
-            keys.public_bytes(),
-            tx,
-        ));
+        let mut conn = PeerConn::new(Uuid::new_v4(), format!("peer-{score}"), keys.public_bytes(), tx);
+        conn.coded_audio = coded_audio;
+        let conn = Arc::new(conn);
         scheduler.add_peer(
             conn.clone(),
             device(),
@@ -1221,19 +1338,25 @@ mod tests {
                         job_id,
                         ephemeral_public_key,
                         sealed,
-                    }) => {
+                    }) if accept => {
                         let eph = crypto::decode_key(&ephemeral_public_key).unwrap();
                         let keys = keys.open_session(eph, job_id).unwrap();
                         let json = keys.open_text(0, true, &decode_sealed(&sealed).unwrap()).unwrap();
                         let task: SpeechTask = serde_json::from_slice(&json).unwrap();
+                        assert_eq!(task.coded_audio, coded_audio);
                         let pcm: Vec<i16> = task.text.chars().map(|c| c as i16).collect();
                         let mut seq = 0;
                         for piece in pcm.chunks(4) {
+                            let piece = if task.coded_audio {
+                                speech::encode_audio(piece)
+                            } else {
+                                pcm_to_bytes(piece)
+                            };
                             let frame = AudioChunk {
                                 job_id,
                                 seq,
                                 last: false,
-                                ciphertext: keys.seal_audio(seq, false, &pcm_to_bytes(piece)).unwrap(),
+                                ciphertext: keys.seal_audio(seq, false, &piece).unwrap(),
                             };
                             peer.handle_audio(&frame.encode()).unwrap();
                             seq += 1;
@@ -1572,6 +1695,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compressed_audio_is_used_when_the_peer_knows_it() {
+        let scheduler = scheduler_with(test_config());
+        tokio::spawn(scheduler.clone().run());
+        let (_peer, _) = spawn_fake_peer_with(&scheduler, 5.0, true, true);
+        let handle = job(&scheduler, &["Hello there."], false, PeerFilter::default());
+        scheduler.submit(handle.job.clone());
+        assert_eq!(said(&finish(handle.outcome).await.unwrap().pcm), "Hello there.");
+        let timings = handle.job.timings();
+        assert_eq!(timings.engine, Some(Duration::from_millis(10)));
+        assert!(timings.queue.is_some() && timings.first_audio.is_some() && timings.first_audio <= timings.peer);
+    }
+
+    #[tokio::test]
+    async fn the_text_does_not_wait_for_the_answer_to_the_offer() {
+        let scheduler = scheduler_with(test_config());
+        tokio::spawn(scheduler.clone().run());
+        let (tx, mut rx) = mpsc::channel(64);
+        let conn = Arc::new(PeerConn::new(
+            Uuid::new_v4(),
+            "silent".into(),
+            PeerKeypair::generate().public_bytes(),
+            tx,
+        ));
+        let voices = vec![voice(&scheduler).model_sha256];
+        scheduler.add_peer(conn.clone(), device(), voices, false, Some(1.0), Some("tiny".into()));
+        let handle = job(&scheduler, &["Hello."], false, PeerFilter::default());
+        scheduler.submit(handle.job.clone());
+        let Some(Outbound::Json(ServerMessage::Offer { job_id: offered, .. })) = rx.recv().await else {
+            panic!("no offer");
+        };
+        let Some(Outbound::Json(ServerMessage::Text { job_id, .. })) = rx.recv().await else {
+            panic!("no text");
+        };
+        assert_eq!(job_id, offered);
+        // A peer that never answers must not start late either.
+        let Some(Outbound::Json(ServerMessage::Cancel { job_id })) = rx.recv().await else {
+            panic!("no cancellation");
+        };
+        assert_eq!(job_id, offered);
+        assert!(conn.active.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_just_finished_is_asked_again_at_once() {
+        let scheduler = scheduler_with(test_config());
+        let (peer, _) = spawn_fake_peer(&scheduler, 5.0, true);
+        let busy_for = |released: Option<Instant>| {
+            scheduler
+                .state
+                .lock()
+                .unwrap()
+                .peers
+                .get_mut(&peer.id)
+                .unwrap()
+                .released = released;
+            scheduler.mark_busy(peer.id);
+            let until = scheduler.state.lock().unwrap().peers[&peer.id].busy_until.unwrap();
+            until.duration_since(Instant::now())
+        };
+        assert!(busy_for(None) > Duration::from_secs(1));
+        assert!(busy_for(Some(Instant::now())) <= FINISHING_COOLDOWN);
+
+        // The dispatcher looks again when the pause is over, not a second later.
+        let handle = job(&scheduler, &["Hello."], false, PeerFilter::default());
+        scheduler.submit(handle.job.clone());
+        assert!(scheduler.dispatch_once() < Duration::from_millis(50));
+    }
+
+    #[tokio::test]
     async fn queue_timeout_fails_the_job() {
         let mut config = (*test_config()).clone();
         config.scheduling.queue_timeout_secs = 0;
@@ -1657,6 +1849,7 @@ mod tests {
             Arc::new(ActiveJob {
                 keys: Arc::new(keys),
                 last_seq: Mutex::new(None),
+                coded: false,
                 events,
             }),
         );

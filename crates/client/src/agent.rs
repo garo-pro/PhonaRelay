@@ -18,7 +18,7 @@ use phonarelay_protocol::messages::{
     Backend, BenchmarkRequest, BenchmarkResult, DECLINE_BUSY, DECLINE_VOICE_MISSING, PeerMessage, ServerMessage,
     decode_sealed, encode_sealed,
 };
-use phonarelay_protocol::speech::{SpeechResult, SpeechTask};
+use phonarelay_protocol::speech::{self, SpeechResult, SpeechTask};
 use phonarelay_protocol::voices::VoiceSpec;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -36,7 +36,7 @@ use crate::ipc::{self, SharedStatus};
 use crate::tones::{self, Tone};
 use crate::updater::StagedUpdate;
 use crate::voices::{self, SyncEvent, VoiceServer, VoiceStore};
-use crate::worker::{Compute, WorkerError, WorkerHandle};
+use crate::worker::{Compute, MAX_LOADED_VOICES, WorkerError, WorkerHandle};
 
 /// Why the agent stopped.
 #[derive(Debug)]
@@ -65,6 +65,9 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 enum Internal {
     JobDone {
         job_id: Uuid,
+        /// The last message about the job. It is sent only when the job is over here too:
+        /// the server answers it with the next offer, which must not find this device busy.
+        report: Option<PeerMessage>,
         worker_failed: bool,
         succeeded: bool,
     },
@@ -296,7 +299,8 @@ impl Agent {
         let connect = tokio_tungstenite::connect_async_tls_with_config(
             request,
             Some(ws_config),
-            false,
+            // Send every message right away (TCP_NODELAY).
+            true,
             Some(tokio_tungstenite::Connector::Rustls(tls)),
         );
         let (socket, _) = match tokio::time::timeout(Duration::from_secs(30), connect).await {
@@ -319,6 +323,7 @@ impl Agent {
             // The server's list is not known yet; the real report follows the welcome.
             voices: Vec::new(),
             busy: false,
+            coded_audio: true,
         };
         if sink.send(json_message(&hello)).await.is_err() {
             return SessionEnd::Disconnected("sending hello failed".into());
@@ -384,6 +389,7 @@ impl Agent {
             }));
         };
         report_voices(&self.store, &offered);
+        self.spawn_prepare(&offered);
 
         let mut ping = tokio::time::interval(PING_INTERVAL);
         let end = loop {
@@ -486,6 +492,7 @@ impl Agent {
                                     offered = voices;
                                     self.update_voices(&offered, pending_benchmark.as_ref(), &wanted_tx);
                                     report_voices(&self.store, &offered);
+                                    self.spawn_prepare(&offered);
                                 }
                             }
                         }
@@ -494,9 +501,15 @@ impl Agent {
                     }
                 }
                 Some(event) = internal_rx.recv() => match event {
-                    Internal::JobDone { job_id, worker_failed, succeeded } => {
+                    Internal::JobDone { job_id, report, worker_failed, succeeded } => {
                         if current.as_ref().is_some_and(|j| j.id == job_id) {
                             current = None;
+                        }
+                        if let Some(report) = report {
+                            let _ = out_tx.send(json_message(&report));
+                        }
+                        if worker_failed {
+                            self.spawn_prepare(&offered);
                         }
                         if succeeded {
                             tones::play(Tone::JobFinished);
@@ -532,6 +545,7 @@ impl Agent {
                     SyncEvent::Ready => {
                         self.count_voices(&offered);
                         report_voices(&self.store, &offered);
+                        self.spawn_prepare(&offered);
                     }
                     SyncEvent::Failed(voice, error) => {
                         warn!(voice = %voice.name, "voice download failed, trying again later: {error}");
@@ -618,6 +632,42 @@ impl Agent {
         });
     }
 
+    /// Loads the voices that are on disk, so that no job has to wait for it.
+    fn spawn_prepare(&self, offered: &[VoiceSpec]) {
+        let voices: Vec<_> = offered
+            .iter()
+            .filter(|v| self.store.has(v))
+            .take(MAX_LOADED_VOICES)
+            .map(|v| (v.name.clone(), self.store.model_path(v), self.store.config_path(v)))
+            .collect();
+        let worker = self.worker.clone();
+        let compute = self.compute();
+        tokio::spawn(async move {
+            for (name, model, config) in voices {
+                // Jobs that arrive meanwhile get their turn between two voices.
+                let mut guard = worker.lock().await;
+                let result = match ensure_worker(&mut guard, compute).await {
+                    Ok(handle) if handle.prepared.contains(&model) => continue,
+                    Ok(handle) => {
+                        let result = handle.prepare(&model, &config, &CancellationToken::new()).await;
+                        handle.prepared.insert(model);
+                        result.map_err(anyhow::Error::from)
+                    }
+                    Err(e) => Err(e),
+                };
+                match result {
+                    Ok(ms) => info!(voice = %name, ms, "voice ready"),
+                    Err(e) => {
+                        warn!(voice = %name, "preparing the voice failed: {e:#}");
+                        // The next job starts a new worker and reports if that fails too.
+                        guard.take();
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
     fn spawn_job(&self, job: JobSpec) {
         tokio::spawn(run_job(job, self.worker.clone(), self.compute()));
     }
@@ -671,6 +721,8 @@ fn open_text(
 struct AudioSender<'a> {
     job_id: Uuid,
     keys: SessionKeys,
+    /// The server understands compressed audio.
+    coded: bool,
     out_tx: &'a mpsc::UnboundedSender<Message>,
     seq: u32,
     sample_rate: u32,
@@ -682,9 +734,13 @@ impl AudioSender<'_> {
     fn send(&mut self, sample_rate: u32, pcm: &[i16]) {
         self.sample_rate = sample_rate;
         self.sample_count += pcm.len() as u64;
-        let bytes = Zeroizing::new(pcm_to_bytes(pcm));
-        for chunk in bytes.chunks(AUDIO_CHUNK_SIZE) {
-            let Ok(ciphertext) = self.keys.seal_audio(self.seq, false, chunk) else {
+        for chunk in pcm.chunks(AUDIO_CHUNK_SIZE / 2) {
+            let chunk = Zeroizing::new(if self.coded {
+                speech::encode_audio(chunk)
+            } else {
+                pcm_to_bytes(chunk)
+            });
+            let Ok(ciphertext) = self.keys.seal_audio(self.seq, false, &chunk) else {
                 self.failed = true;
                 return;
             };
@@ -741,13 +797,14 @@ async fn run_job(job: JobSpec, worker: Arc<Mutex<Option<WorkerHandle>>>, compute
         out_tx,
         internal_tx,
     } = job;
-    let send_failed = |error: String| {
-        let _ = out_tx.send(json_message(&PeerMessage::JobFailed {
+    let failed = |error: String| {
+        Some(PeerMessage::JobFailed {
             job_id,
             error,
             retryable: true,
-        }));
+        })
     };
+    let mut report = None;
     let mut worker_failed = false;
     let mut succeeded = false;
 
@@ -755,7 +812,7 @@ async fn run_job(job: JobSpec, worker: Arc<Mutex<Option<WorkerHandle>>>, compute
     let handle = match ensure_worker(&mut guard, compute).await {
         Ok(h) => Some(h),
         Err(e) => {
-            send_failed(format!("{e:#}"));
+            report = failed(format!("{e:#}"));
             worker_failed = true;
             None
         }
@@ -773,6 +830,7 @@ async fn run_job(job: JobSpec, worker: Arc<Mutex<Option<WorkerHandle>>>, compute
             let mut sender = AudioSender {
                 job_id,
                 keys,
+                coded: task.coded_audio,
                 out_tx: &out_tx,
                 seq: 0,
                 sample_rate: 0,
@@ -790,11 +848,11 @@ async fn run_job(job: JobSpec, worker: Arc<Mutex<Option<WorkerHandle>>>, compute
                     let samples = sender.sample_count;
                     match sender.finish(processing_ms, first_audio_ms) {
                         Ok(message) => {
-                            let _ = out_tx.send(json_message(&message));
+                            report = Some(message);
                             info!(%job_id, processing_ms, samples, "job finished");
                             succeeded = true;
                         }
-                        Err(e) => send_failed(format!("sealing the result failed: {e:#}")),
+                        Err(e) => report = failed(format!("sealing the result failed: {e:#}")),
                     }
                 }
                 Err(WorkerError::Cancelled) => debug!(%job_id, "job cancelled"),
@@ -802,12 +860,12 @@ async fn run_job(job: JobSpec, worker: Arc<Mutex<Option<WorkerHandle>>>, compute
                     warn!(%job_id, "the worker process crashed");
                     guard.take();
                     worker_failed = true;
-                    send_failed("the speech worker crashed".into());
+                    report = failed("the speech worker crashed".into());
                 }
                 Err(WorkerError::Failed(message)) => {
                     warn!(%job_id, %message, "speaking failed");
                     worker_failed = true;
-                    send_failed(message);
+                    report = failed(message);
                 }
             }
         }
@@ -815,6 +873,7 @@ async fn run_job(job: JobSpec, worker: Arc<Mutex<Option<WorkerHandle>>>, compute
     drop(guard);
     let _ = internal_tx.send(Internal::JobDone {
         job_id,
+        report,
         worker_failed,
         succeeded,
     });

@@ -17,7 +17,8 @@
 //! | peer_mode | "require" (default) or "prefer" (fall back to other peers)      |
 //! | exclude_peer | peer id or name, or a list of them, that must never be used  |
 //!
-//! The answer is the audio file. The peer fields only work with
+//! The answer is the audio file, with a `Server-Timing` header that says where the time
+//! went. The peer fields only work with
 //! `[api] allow_peer_selection = true`.
 //!
 //! A `PhonaRelay-Job-Id: <uuid>` header keeps the job when the caller disconnects; see
@@ -25,7 +26,7 @@
 
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::body::{Body, Bytes};
@@ -46,7 +47,7 @@ use uuid::Uuid;
 use crate::app::{ApiError, SharedState};
 use crate::auth;
 use crate::config::MAX_SENTENCE_SILENCE_MS;
-use crate::db::JobRecord;
+use crate::db::{JobRecord, Write};
 use crate::encode::{self, AudioFormat, Encoder};
 use crate::kept::{self, KeptAudio, KeptJob};
 use crate::library::Voice;
@@ -120,7 +121,7 @@ impl ActiveJobGuard {
         if *count >= app.config.rate_limit.max_active_jobs_per_token {
             return Err(ApiError::too_many(
                 "too many jobs of this token are queued or running",
-                std::time::Duration::from_secs(5),
+                Duration::from_secs(5),
             ));
         }
         *count += 1;
@@ -545,13 +546,30 @@ impl JobContext {
             override_rejected: self.override_rejected,
             error: outcome.err().map(str::to_string),
         };
-        if let Err(e) = self.app.db.record_job(&record) {
-            warn!("storing job statistics failed: {e:#}");
-        }
+        self.app.db.later(Write::Job(record));
+    }
+
+    /// The `Server-Timing` header: where the time went until now, in milliseconds.
+    fn timing(&self, job: &Job, encode: Option<Duration>) -> String {
+        let t = job.timings();
+        // The end of a job is not known yet when its answer is streamed.
+        let transfer = t.peer.zip(t.engine).map(|(peer, engine)| peer.saturating_sub(engine));
+        [
+            ("queue", t.queue),
+            ("first-audio", t.first_audio),
+            ("engine", t.engine),
+            ("transfer", transfer),
+            ("encode", encode),
+            ("total", Some(self.started.elapsed())),
+        ]
+        .into_iter()
+        .filter_map(|(name, time)| Some(format!("{name};dur={:.1}", time?.as_secs_f64() * 1000.0)))
+        .collect::<Vec<_>>()
+        .join(", ")
     }
 
     /// Headers that describe the job on every audio response.
-    fn describe(&self, response: &mut Response, job: &Job) {
+    fn describe(&self, response: &mut Response, job: &Job, encode: Option<Duration>) {
         let headers = response.headers_mut();
         let mut add = |name: &'static str, value: &str| {
             // Not `from_str`: names such as "pt_PT-tugão-medium" are not ASCII.
@@ -564,6 +582,7 @@ impl JobContext {
         for notice in &self.notices {
             add("x-phonarelay-notice", notice);
         }
+        add("server-timing", &self.timing(job, encode));
     }
 }
 
@@ -587,6 +606,7 @@ pub(crate) async fn wait_response(
     cancel_on_drop.disarm();
     context.finish(&job, outcome.as_ref().map(|s| s.samples).map_err(String::as_str));
     let Speech { pcm, samples } = outcome.map_err(bad_gateway)?;
+    let encoding = Instant::now();
     let audio = tokio::task::spawn_blocking(move || encode(&pcm))
         .await
         .map_err(ApiError::internal)?
@@ -600,7 +620,7 @@ pub(crate) async fn wait_response(
         audio,
     )
         .into_response();
-    context.describe(&mut response, &job);
+    context.describe(&mut response, &job, Some(encoding.elapsed()));
     Ok(response)
 }
 
@@ -609,7 +629,7 @@ type AudioItem = Result<Bytes, String>;
 
 /// Starts encoding a streamed job. The receiver gets the encoded audio piece by piece and
 /// closes after the last one; dropping it cancels the job.
-pub(crate) fn encode_live(context: JobContext, handle: JobHandle, encoder: Encoder) -> mpsc::Receiver<AudioItem> {
+pub(crate) fn encode_live(context: Arc<JobContext>, handle: JobHandle, encoder: Encoder) -> mpsc::Receiver<AudioItem> {
     let (tx, rx) = mpsc::channel::<AudioItem>(16);
     let JobHandle {
         job,
@@ -694,14 +714,17 @@ pub(crate) async fn stream_response(
     content_type: String,
 ) -> Result<Response, ApiError> {
     let job = handle.job.clone();
-    let mut response = ().into_response();
-    context.describe(&mut response, &job);
-    let mut audio = encode_live(context, handle, encoder);
+    let context = Arc::new(context);
+    let mut audio = encode_live(context.clone(), handle, encoder);
     // Until the first audio is there, a failure can still be a proper error response.
     let first = match audio.recv().await {
         Some(Err(e)) => return Err(bad_gateway(e)),
         first => first,
     };
+    let mut response = ().into_response();
+    context.describe(&mut response, &job, None);
+    // The job's slot is free again when the audio ends, not when this answer does.
+    drop(context);
     let rest = ReceiverStream::new(audio);
     let body = tokio_stream::iter(first)
         .chain(rest)
@@ -951,7 +974,6 @@ pub async fn job_events(
 mod tests {
     use super::*;
     use axum::body::to_bytes;
-    use std::time::Duration;
 
     use crate::app::AppState;
     use crate::config::ServerConfig;
@@ -1221,7 +1243,7 @@ mod tests {
         let (context, handle) = submitted(&app, token_id, true, vec![]);
         let job = handle.job.clone();
         drop(encode_live(
-            context,
+            Arc::new(context),
             handle,
             Encoder::new(AudioFormat::Pcm, 22_050).unwrap(),
         ));
@@ -1282,7 +1304,11 @@ mod tests {
         let (app, _, token_id) = state_with_token("phone");
         let (context, handle) = submitted(&app, token_id, true, vec![]);
         handle.job.speak_for_test(&[&[1, 2], &[3]]);
-        let mut audio = encode_live(context, handle, Encoder::new(AudioFormat::Pcm, 22_050).unwrap());
+        let mut audio = encode_live(
+            Arc::new(context),
+            handle,
+            Encoder::new(AudioFormat::Pcm, 22_050).unwrap(),
+        );
         let mut bytes = Vec::new();
         while let Some(piece) = tokio::time::timeout(Duration::from_secs(5), audio.recv())
             .await
@@ -1292,5 +1318,26 @@ mod tests {
         }
         assert_eq!(bytes, [1, 0, 2, 0, 3, 0]);
         assert!(app.active_jobs.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn answers_say_where_the_time_went() {
+        let (app, _, token_id) = state_with_token("phone");
+        for stream in [false, true] {
+            let (context, handle) = submitted(&app, token_id, stream, vec![]);
+            handle.job.speak_for_test(&[&[1, 2]]);
+            let response = if stream {
+                let encoder = Encoder::new(AudioFormat::Pcm, 22_050).unwrap();
+                stream_response(context, handle, encoder, "audio/pcm".into()).await
+            } else {
+                let encode = |pcm: &[i16]| encode::encode(AudioFormat::Pcm, 22_050, pcm);
+                wait_response(context, handle, encode, "audio/pcm".into()).await
+            }
+            .unwrap();
+            let timing = response.headers()["server-timing"].to_str().unwrap().to_string();
+            assert!(timing.contains("total;dur="), "{timing}");
+            assert_eq!(timing.contains("encode;dur="), !stream, "{timing}");
+            assert_eq!(to_bytes(response.into_body(), 100).await.unwrap(), [1, 0, 2, 0][..]);
+        }
     }
 }

@@ -276,7 +276,7 @@ pub fn render(report: &Report) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{JobRecord, PartRecord};
+    use crate::db::{JobRecord, PartRecord, Write};
     use uuid::Uuid;
 
     #[test]
@@ -288,7 +288,7 @@ mod tests {
         let session = db.open_session(peer).unwrap();
         db.close_session(session).unwrap();
         let job = Uuid::new_v4();
-        db.record_job(&JobRecord {
+        db.later(Write::Job(JobRecord {
             id: job,
             api_token_id: Uuid::new_v4(),
             created_at: now(),
@@ -302,9 +302,8 @@ mod tests {
             total_ms: 9_000,
             override_rejected: false,
             error: None,
-        })
-        .unwrap();
-        db.record_part(&PartRecord {
+        }));
+        db.later(Write::Part(PartRecord {
             id: Uuid::new_v4(),
             job_id: job,
             peer_id: Some(peer),
@@ -315,8 +314,7 @@ mod tests {
             processing_ms: Some(8_000),
             first_audio_ms: Some(900),
             error: None,
-        })
-        .unwrap();
+        }));
 
         let report = collect(&db, 7).unwrap();
         assert_eq!(report.jobs.done, 1);

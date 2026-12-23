@@ -18,6 +18,7 @@ mod logging;
 mod net;
 mod release;
 mod setup;
+mod split;
 mod tones;
 #[cfg(feature = "gui")]
 mod tray;

@@ -64,7 +64,11 @@ impl AudioChunk {
 
 /// Converts 16-bit PCM samples to little-endian bytes.
 pub fn pcm_to_bytes(samples: &[i16]) -> Vec<u8> {
-    samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+    let mut bytes = vec![0; samples.len() * 2];
+    for (out, sample) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(samples) {
+        *out = sample.to_le_bytes();
+    }
+    bytes
 }
 
 /// Converts little-endian bytes back to 16-bit PCM samples.

@@ -26,11 +26,13 @@ It is the counterpart of [VerbaRelay](https://github.com/garo-pro/VerbaRelay), w
 1. **Enrollment.** On its first start a client asks for the server address and the server's master password. It creates an X25519 key pair, sends the public key and receives a personal token. The master password is used only for this step; every device has its own token.
 2. **Voices.** The client compares its voices with the server's, downloads what is missing (checked with SHA-256) and deletes what the server no longer has.
 3. **Scoring.** The client measures how fast it speaks a fixed text with the server's benchmark voice, on the CPU and on the graphics card, and keeps the faster one. The speed, in multiples of real time, becomes its **speech score**. The score is refined with every real job (moving average).
-4. **Dispatching.** For each request the server picks the free peer with the highest score that has the voice, asks it whether it is available ("offer"), and only after the peer accepts sends the encrypted text to it. A peer works on one job at a time; while it is busy, the next best peer is asked.
-5. **Results.** The peer sends each finished sentence back immediately, so the caller can already listen (`stream`). If a peer declines, gets stuck or disconnects, the job moves to the next peer.
+4. **Dispatching.** For each request the server picks the free peer with the highest score that has the voice, asks it whether it is available ("offer") and sends the text right behind, encrypted for this peer, so that no time is lost waiting for the answer. A peer that declines drops the text unread. A peer works on one job at a time; while it is busy, the next best peer is asked.
+5. **Results.** The peer sends the audio back while it is made, losslessly compressed: whole sentences, or with `stream` the first third of a second of a sentence as soon as it exists, so the caller can already listen. If a peer declines, gets stuck or disconnects, the job moves to the next peer.
 6. **Long texts** (1500 characters or more by default) are cut between sentences and spoken in parallel on several idle peers, then put back together in order.
 
 All native code runs in a separate worker process, so even a crashing graphics driver cannot take the client down; after repeated failures of the graphics card the client falls back to the CPU on its own.
+
+Peers are ready before the first job: they load up to four voices when they connect and speak a few words with them to warm up. A voice consists of two networks. The first, which decides what to say how, is small and always runs on the CPU. The second turns that into sound and is computed in pieces side by side, on the CPU's cores or on the graphics card. The pieces overlap, so the result is the same as in one go. After a pause a graphics card needs a moment to get up to speed, so with voices that are easy for the CPU, the first sentences of a text are made there as well.
 
 There is no CUDA package: Piper's voices are so small that a current CPU (about 45 to 60 times real time with a "medium" voice) keeps up with an RTX 4070, and the CUDA libraries would add 1.6 GB. The graphics card pays off for "high" voices, where DirectML is about as fast as CUDA.
 
@@ -39,7 +41,7 @@ There is no CUDA package: Piper's voices are so small that a current CPU (about 
 | Layer | Protection |
 |---|---|
 | Transport | TLS 1.3/1.2 (rustls) between all parties. Plain HTTP only with explicit opt-in for testing. |
-| Text | Per job: ephemeral X25519 key exchange with the selected peer, HKDF-SHA256, ChaCha20-Poly1305. Only the selected peer can decrypt. |
+| Text | Per job: ephemeral X25519 key exchange with the selected peer, HKDF-SHA256, ChaCha20-Poly1305. Only the peer that was asked can decrypt it. |
 | Speech | Encrypted the same way with a separate key from the peer back to the server. Job id, chunk number and end marker are authenticated, so chunks cannot be replayed, reordered or left out. |
 | At rest | Text and speech are held in memory only and never written to disk. |
 | Voices | Downloaded only with a peer token, over TLS, and checked against the SHA-256 the server names before use. |
@@ -167,7 +169,7 @@ JSON fields:
 | `sentence_silence_ms` | `200` | Pause between sentences |
 | `noise_scale`, `noise_w_scale` | from the voice | Variation of the sound and of the rhythm, 0 to 2 |
 | `format` | `wav` | `wav`, `mp3`, `opus` (in Ogg), `flac` or `pcm` (16-bit little-endian mono at the voice's sample rate) |
-| `stream` | `false` | Send the audio while it is produced (FLAC arrives at the end) |
+| `stream` | `false` | Send the audio while it is produced, from the first part of the first sentence on (FLAC arrives at the end) |
 | `split` | `true` | Allow splitting long texts across peers |
 | `peer` | any | Peer id or name, or a list of them, that must handle the request; needs `allow_peer_selection` |
 | `peer_mode` | `require` | With `peer`: `require` fails the request if the peer cannot take it, `prefer` falls back to normal scoring |
@@ -184,7 +186,11 @@ curl -sN -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
      https://speech.example.com:8444/api/v1/speech | ffplay -nodisp -autoexit -
 ```
 
-The answer is the audio. Headers describe it: `X-PhonaRelay-Voice`, `X-PhonaRelay-Job`, `X-PhonaRelay-Duration-Ms` (not when streaming) and `X-PhonaRelay-Notice` for anything in the request that was not used. If a streamed job fails before its first audio, the answer is a normal error; afterwards the connection is cut.
+The answer is the audio. Headers describe it: `X-PhonaRelay-Voice`, `X-PhonaRelay-Job`, `X-PhonaRelay-Duration-Ms` (not when streaming), `Server-Timing` and `X-PhonaRelay-Notice` for anything in the request that was not used. If a streamed job fails before its first audio, the answer is a normal error; afterwards the connection is cut.
+
+**Lowest delay.** Send one sentence per request with `"stream": true` and `"format": "pcm"`. The body is then nothing but samples (16-bit little-endian mono), sent in chunks of any size, so a chunk may end in the middle of a sample. The rate is in the content type, for example `audio/pcm; rate=22050; channels=1`. A streamed `wav` starts with a header that names no length. Keep the connection open between requests.
+
+**Timing.** `Server-Timing` says in milliseconds where the time of a request went: `queue` (until a peer was asked), `first-audio` (from then until its first audio arrived), `engine` (the peer's own work), `transfer` (the rest of the peer's time: network and encryption), `encode` (the audio format) and `total`. A streamed answer begins before the rest is known and only has `queue`, `first-audio` and `total`, the time until its first audio.
 
 **Voice policy.** With `[voices] allow_request_override = false` a requested voice is ignored and a notice says so.
 

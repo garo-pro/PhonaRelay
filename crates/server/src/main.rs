@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use axum_server::accept::NoDelayAcceptor;
 use clap::{Parser, Subcommand};
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -486,6 +487,7 @@ async fn serve(config: ServerConfig) -> anyhow::Result<()> {
                 .await
                 .with_context(|| format!("loading TLS certificate {}", tls.cert.display()))?;
             axum_server::bind_rustls(addr, rustls)
+                .map(|tls| tls.acceptor(NoDelayAcceptor))
                 .handle(handle)
                 .serve(router)
                 .await?;
@@ -494,7 +496,11 @@ async fn serve(config: ServerConfig) -> anyhow::Result<()> {
             if !addr.ip().is_loopback() {
                 warn!("TLS is disabled; only run like this behind a reverse proxy that terminates TLS");
             }
-            axum_server::bind(addr).handle(handle).serve(router).await?;
+            axum_server::bind(addr)
+                .acceptor(NoDelayAcceptor)
+                .handle(handle)
+                .serve(router)
+                .await?;
         }
     }
     Ok(())

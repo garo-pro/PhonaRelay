@@ -53,7 +53,7 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
-windows-sys = { version = "0.101", features = ["Win32_Media_Audio"] }
+windows-sys = { version = "0.101", features = ["Win32_Media_Audio", "Win32_System_Threading"] }
 
 [dev-dependencies]
 tempfile = "3"

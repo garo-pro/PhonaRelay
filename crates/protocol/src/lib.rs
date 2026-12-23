@@ -2,10 +2,12 @@
 //!
 //! * [`messages`]: the JSON control messages exchanged over the peer WebSocket.
 //! * [`crypto`]: per-job end-to-end encryption between the server and one peer.
+//! * [`codec`]: lossless compression of that audio.
 //! * [`frames`]: the binary WebSocket frames that carry encrypted audio.
 //! * [`voices`]: the Piper voices a server hands out.
 //! * [`speech`]: what a peer is asked to say and what it reports back.
 
+pub mod codec;
 pub mod crypto;
 pub mod frames;
 pub mod messages;

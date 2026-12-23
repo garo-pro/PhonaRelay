@@ -40,6 +40,8 @@ pub async fn measure(
     let task = |text: &str| SpeechTask {
         text: text.to_string(),
         options: SpeechOptions::default(),
+        stream: false,
+        coded_audio: false,
     };
     // GPUs also prepare for the lengths of the sentences, so the text itself runs once uncounted.
     worker.speak(&model, &config, &task(WARMUP), &cancel, |_, _| {}).await?;

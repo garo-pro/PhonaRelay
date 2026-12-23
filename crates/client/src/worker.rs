@@ -10,6 +10,7 @@
 //! rate as u32 LE, then 16-bit PCM). Text and audio are passed through the pipes
 //! only and never written to disk.
 
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -29,14 +30,14 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
-use crate::engine::{Engine, EngineDevice, Voice};
+use crate::engine::{Engine, EngineDevice, Piece, Voice, WARNING};
 
 const KIND_JSON: u8 = 1;
 const KIND_AUDIO: u8 = 2;
 const MAX_FRAME: usize = 1 << 30;
 
 /// Voices kept in memory. Loading one takes about a second.
-const MAX_LOADED_VOICES: usize = 4;
+pub const MAX_LOADED_VOICES: usize = 4;
 
 /// Separates pieces of text that are spoken as independent utterances.
 const UTTERANCE_BREAK: &str = "\n\n";
@@ -59,6 +60,11 @@ pub enum WorkerRequest {
         model: PathBuf,
         config: PathBuf,
         task: SpeechTask,
+    },
+    /// Load a voice and speak something nobody hears, so its first job is as fast as any other.
+    Prepare {
+        model: PathBuf,
+        config: PathBuf,
     },
     Cancel,
     Shutdown,
@@ -85,11 +91,16 @@ pub enum WorkerEvent {
 // Worker side (runs in the child process, synchronous)
 // ---------------------------------------------------------------------------
 
-fn write_frame(out: &mut impl Write, kind: u8, payload: &[u8]) -> std::io::Result<()> {
-    out.write_all(&[kind])?;
-    out.write_all(&(payload.len() as u32).to_le_bytes())?;
-    out.write_all(payload)?;
-    out.flush()
+/// One buffer, so the other side is not woken up for the header alone.
+fn frame(kind: u8, payload: &[&[u8]]) -> Zeroizing<Vec<u8>> {
+    let len: usize = payload.iter().map(|p| p.len()).sum();
+    let mut frame = Zeroizing::new(Vec::with_capacity(5 + len));
+    frame.push(kind);
+    frame.extend_from_slice(&(len as u32).to_le_bytes());
+    for part in payload {
+        frame.extend_from_slice(part);
+    }
+    frame
 }
 
 fn read_frame(input: &mut impl Read) -> std::io::Result<(u8, Vec<u8>)> {
@@ -104,21 +115,23 @@ fn read_frame(input: &mut impl Read) -> std::io::Result<(u8, Vec<u8>)> {
     Ok((header[0], payload))
 }
 
-fn emit_frame(kind: u8, payload: &[u8]) {
+fn emit_frame(kind: u8, payload: &[&[u8]]) {
     let mut out = std::io::stdout().lock();
-    if write_frame(&mut out, kind, payload).is_err() {
+    if out.write_all(&frame(kind, payload)).and_then(|()| out.flush()).is_err() {
         std::process::exit(0); // Parent is gone.
     }
 }
 
 fn emit(event: &WorkerEvent) {
-    emit_frame(KIND_JSON, &serde_json::to_vec(event).expect("worker events serialize"));
+    emit_frame(
+        KIND_JSON,
+        &[&serde_json::to_vec(event).expect("worker events serialize")],
+    );
 }
 
 fn emit_audio(sample_rate: u32, pcm: &[i16]) {
-    let mut payload = Zeroizing::new(sample_rate.to_le_bytes().to_vec());
-    payload.extend_from_slice(&Zeroizing::new(pcm_to_bytes(pcm)));
-    emit_frame(KIND_AUDIO, &payload);
+    let bytes = Zeroizing::new(pcm_to_bytes(pcm));
+    emit_frame(KIND_AUDIO, &[&sample_rate.to_le_bytes(), &bytes]);
 }
 
 enum Incoming {
@@ -126,6 +139,10 @@ enum Incoming {
         model: PathBuf,
         config: PathBuf,
         task: SpeechTask,
+    },
+    Prepare {
+        model: PathBuf,
+        config: PathBuf,
     },
     Shutdown,
 }
@@ -163,25 +180,71 @@ fn speak_all(
     voice: &Voice<'_>,
     text: &str,
     options: &SpeechOptions,
+    stream: bool,
     abort: &AtomicI32,
     on_audio: &mut dyn FnMut(u32, &[i16]),
 ) -> anyhow::Result<()> {
     let mut first = true;
     for utterance in text.split(UTTERANCE_BREAK).filter(|t| !t.trim().is_empty()) {
-        voice.speak(utterance, options, abort, &mut |rate, pcm| {
-            let pause = u64::from(rate) * u64::from(options.sentence_silence_ms) / 1000;
-            if !std::mem::replace(&mut first, false) && pause > 0 {
-                on_audio(rate, &vec![0; pause as usize]);
+        voice.speak(utterance, options, stream, abort, &mut |piece: Piece<'_>| {
+            let pause = u64::from(piece.sample_rate) * u64::from(options.sentence_silence_ms) / 1000;
+            if piece.sentence_start && !std::mem::replace(&mut first, false) && pause > 0 {
+                on_audio(piece.sample_rate, &vec![0; pause as usize]);
             }
-            on_audio(rate, pcm);
+            on_audio(piece.sample_rate, piece.pcm);
         })?;
     }
     Ok(())
 }
 
+/// Spoken while a voice is prepared: a short and a longer sentence, because graphics
+/// cards and memory pools prepare for the sizes they see.
+const PREPARE_TEXTS: [&str; 2] = [
+    "Hello.",
+    "The harbour was quiet when the first boats came in, because the wind had turned during the night and the sea was still rough.",
+];
+
+fn prepare(voice: &Voice<'_>, abort: &AtomicI32) -> anyhow::Result<()> {
+    for text in PREPARE_TEXTS {
+        for stream in [false, true] {
+            voice.speak(text, &SpeechOptions::default(), stream, abort, &mut |_| {})?;
+        }
+    }
+    Ok(())
+}
+
+/// Keeps Windows from slowing the worker down to save energy, which it may do with
+/// anything that has no window.
+#[cfg(windows)]
+fn claim_full_speed() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
+    };
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: the pseudo handle of this process is always valid, and `state` has the type
+    // and size this information class expects. Failures only cost speed.
+    unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw const state).cast(),
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn claim_full_speed() {}
+
 /// Entry point of `phonarelay-client worker`.
 pub fn run_worker(install_dir: &Path, compute: Compute) -> anyhow::Result<()> {
     let started = Instant::now();
+    claim_full_speed();
     let engine = match Engine::load(install_dir) {
         Ok(e) => e,
         Err(e) => {
@@ -221,6 +284,10 @@ pub fn run_worker(install_dir: &Path, compute: Compute) -> anyhow::Result<()> {
                     reader_abort.store(0, Ordering::SeqCst);
                     let _ = jobs_tx.send(Incoming::Job { model, config, task });
                 }
+                Ok(WorkerRequest::Prepare { model, config }) => {
+                    reader_abort.store(0, Ordering::SeqCst);
+                    let _ = jobs_tx.send(Incoming::Prepare { model, config });
+                }
                 Ok(WorkerRequest::Cancel) => reader_abort.store(1, Ordering::SeqCst),
                 Ok(WorkerRequest::Shutdown) | Err(_) => {
                     reader_abort.store(1, Ordering::SeqCst);
@@ -231,12 +298,22 @@ pub fn run_worker(install_dir: &Path, compute: Compute) -> anyhow::Result<()> {
         }
     });
 
-    while let Ok(Incoming::Job { model, config, task }) = jobs_rx.recv() {
-        let outcome = voices.get(&model, &config).and_then(|voice| {
-            let started = Instant::now();
-            speak_all(voice, &task.text, &task.options, &abort, &mut emit_audio)?;
-            Ok(started.elapsed().as_millis() as u64)
-        });
+    while let Ok(incoming) = jobs_rx.recv() {
+        let outcome = match incoming {
+            Incoming::Job { model, config, task } => voices.get(&model, &config).and_then(|voice| {
+                let started = Instant::now();
+                speak_all(voice, &task.text, &task.options, task.stream, &abort, &mut emit_audio)?;
+                Ok(started.elapsed().as_millis() as u64)
+            }),
+            Incoming::Prepare { model, config } => {
+                let started = Instant::now();
+                voices
+                    .get(&model, &config)
+                    .and_then(|voice| prepare(voice, &abort))
+                    .map(|()| started.elapsed().as_millis() as u64)
+            }
+            Incoming::Shutdown => break,
+        };
         match outcome {
             Ok(processing_ms) => emit(&WorkerEvent::Done { processing_ms }),
             Err(e) => emit(&WorkerEvent::Error {
@@ -315,6 +392,8 @@ pub struct WorkerHandle {
     stdin: Arc<Mutex<ChildStdin>>,
     stdout: BufReader<ChildStdout>,
     pub compute: Compute,
+    /// Models of the voices that were loaded ahead of their first job.
+    pub prepared: HashSet<PathBuf>,
 }
 
 /// One message from the worker.
@@ -323,11 +402,10 @@ enum WorkerMessage {
     Audio(u32, Zeroizing<Vec<i16>>),
 }
 
-async fn write_frame_async(stdin: &Mutex<ChildStdin>, kind: u8, payload: &[u8]) -> std::io::Result<()> {
+async fn send_request(stdin: &Mutex<ChildStdin>, request: &WorkerRequest) -> std::io::Result<()> {
+    let json = Zeroizing::new(serde_json::to_vec(request).expect("requests serialize"));
     let mut stdin = stdin.lock().await;
-    stdin.write_all(&[kind]).await?;
-    stdin.write_all(&(payload.len() as u32).to_le_bytes()).await?;
-    stdin.write_all(payload).await?;
+    stdin.write_all(&frame(KIND_JSON, &[&json])).await?;
     stdin.flush().await
 }
 
@@ -386,7 +464,9 @@ impl WorkerHandle {
                 use tokio::io::AsyncBufReadExt;
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    if !line.trim().is_empty() {
+                    if let Some(warning) = line.strip_prefix(WARNING) {
+                        warn!(target: "worker", "{warning}");
+                    } else if !line.trim().is_empty() {
                         debug!(target: "worker", "{line}");
                     }
                 }
@@ -407,6 +487,7 @@ impl WorkerHandle {
             stdin,
             stdout,
             compute,
+            prepared: HashSet::new(),
         })
     }
 
@@ -418,15 +499,37 @@ impl WorkerHandle {
         config: &Path,
         task: &SpeechTask,
         cancel: &CancellationToken,
-        mut on_audio: impl FnMut(u32, &[i16]),
+        mut on_audio: impl FnMut(u32, &[i16]) + Send,
     ) -> Result<u64, WorkerError> {
         let request = WorkerRequest::Speak {
             model: model.to_path_buf(),
             config: config.to_path_buf(),
             task: task.clone(),
         };
-        let json = Zeroizing::new(serde_json::to_vec(&request).expect("requests serialize"));
-        write_frame_async(&self.stdin, KIND_JSON, &json)
+        self.run(&request, cancel, &mut on_audio).await
+    }
+
+    /// Loads a voice ahead of its first job. Returns how long it took in milliseconds.
+    pub async fn prepare(
+        &mut self,
+        model: &Path,
+        config: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<u64, WorkerError> {
+        let request = WorkerRequest::Prepare {
+            model: model.to_path_buf(),
+            config: config.to_path_buf(),
+        };
+        self.run(&request, cancel, &mut |_, _| {}).await
+    }
+
+    async fn run(
+        &mut self,
+        request: &WorkerRequest,
+        cancel: &CancellationToken,
+        on_audio: &mut (dyn FnMut(u32, &[i16]) + Send),
+    ) -> Result<u64, WorkerError> {
+        send_request(&self.stdin, request)
             .await
             .map_err(|_| WorkerError::Crashed)?;
 
@@ -440,8 +543,7 @@ impl WorkerHandle {
                         message = &mut read => break message?,
                         () = cancel.cancelled(), if !cancel_sent => {
                             cancel_sent = true;
-                            let json = serde_json::to_vec(&WorkerRequest::Cancel).expect("requests serialize");
-                            write_frame_async(&self.stdin, KIND_JSON, &json).await.map_err(|_| WorkerError::Crashed)?;
+                            send_request(&self.stdin, &WorkerRequest::Cancel).await.map_err(|_| WorkerError::Crashed)?;
                         }
                     }
                 }
@@ -460,8 +562,7 @@ impl WorkerHandle {
 
     /// Stops the worker.
     pub async fn shutdown(mut self) {
-        let json = serde_json::to_vec(&WorkerRequest::Shutdown).expect("requests serialize");
-        let _ = write_frame_async(&self.stdin, KIND_JSON, &json).await;
+        let _ = send_request(&self.stdin, &WorkerRequest::Shutdown).await;
         if tokio::time::timeout(Duration::from_secs(5), self.child.wait())
             .await
             .is_err()
@@ -478,8 +579,7 @@ mod tests {
 
     #[test]
     fn frames_round_trip() {
-        let mut buf = Vec::new();
-        write_frame(&mut buf, KIND_JSON, b"{\"op\":\"cancel\"}").unwrap();
+        let buf = frame(KIND_JSON, &[b"{\"op\":", b"\"cancel\"}"]);
         let (kind, payload) = read_frame(&mut buf.as_slice()).unwrap();
         assert_eq!(kind, KIND_JSON);
         let request: WorkerRequest = serde_json::from_slice(&payload).unwrap();
