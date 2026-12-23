@@ -82,6 +82,8 @@ pub struct PeerConn {
     pub closed: CancellationToken,
     /// The peer can send compressed audio.
     pub coded_audio: bool,
+    /// The peer shows its score and wants to hear about changes.
+    pub wants_score: bool,
     pending_offers: Mutex<HashMap<Uuid, oneshot::Sender<OfferAnswer>>>,
     active: Mutex<HashMap<Uuid, Arc<ActiveJob>>>,
 }
@@ -112,6 +114,7 @@ impl PeerConn {
             tx,
             closed: CancellationToken::new(),
             coded_audio: false,
+            wants_score: false,
             pending_offers: Mutex::new(HashMap::new()),
             active: Mutex::new(HashMap::new()),
         }
@@ -736,6 +739,11 @@ impl Scheduler {
             .count()
     }
 
+    /// The valid score of a connected peer.
+    pub fn peer_score(&self, peer_id: Uuid) -> Option<f64> {
+        self.state.lock().unwrap().peers.get(&peer_id).and_then(|s| s.score)
+    }
+
     /// Number of connected peers.
     pub fn peer_count(&self) -> usize {
         self.state.lock().unwrap().peers.len()
@@ -965,6 +973,10 @@ impl Scheduler {
             }
             let score = slot.score.map_or(observed, |old| 0.8 * old + 0.2 * observed);
             slot.score = Some(score);
+            if slot.conn.wants_score {
+                // Only for display: when the channel is full, the next job brings a newer one.
+                let _ = slot.conn.tx.try_send(Outbound::Json(ServerMessage::Score { score }));
+            }
             score
         };
         self.db.later(Write::Score {
@@ -1889,6 +1901,28 @@ mod tests {
         assert!(!handle.job.is_done());
         scheduler.update_voices(peer.id, vec![voice(&scheduler).model_sha256]);
         assert_eq!(said(&finish(handle.outcome).await.unwrap().pcm), "Hello.");
+    }
+
+    #[tokio::test]
+    async fn peers_learn_their_stored_and_refined_score() {
+        let scheduler = scheduler_with(test_config());
+        for wants_score in [true, false] {
+            let (tx, mut rx) = mpsc::channel(4);
+            let mut conn = PeerConn::new(Uuid::new_v4(), "p".into(), [9; 32], tx);
+            conn.wants_score = wants_score;
+            let conn = Arc::new(conn);
+            let request = scheduler.add_peer(conn.clone(), device(), vec![], false, Some(10.0), Some("tiny".into()));
+            assert!(request.is_none());
+            assert_eq!(scheduler.peer_score(conn.id), Some(10.0));
+
+            scheduler.update_score_from_job(conn.id, "tiny", 20_000, 1_000);
+            assert_eq!(scheduler.peer_score(conn.id), Some(12.0));
+            match rx.try_recv() {
+                Ok(Outbound::Json(ServerMessage::Score { score })) => assert!(wants_score && score == 12.0),
+                Ok(_) => panic!("unexpected message"),
+                Err(_) => assert!(!wants_score),
+            }
+        }
     }
 
     #[tokio::test]

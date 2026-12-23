@@ -190,6 +190,7 @@ async fn run_peer(app: SharedState, peer: PeerRow, public_key: [u8; 32], socket:
         voices,
         busy,
         coded_audio,
+        wants_score,
     }) = hello
     else {
         debug!(peer = %peer.id, "connection closed before hello");
@@ -223,6 +224,7 @@ async fn run_peer(app: SharedState, peer: PeerRow, public_key: [u8; 32], socket:
     let (tx, mut rx) = mpsc::channel::<Outbound>(16);
     let mut conn = PeerConn::new(peer.id, peer.name.clone(), public_key, tx.clone());
     conn.coded_audio = coded_audio;
+    conn.wants_score = wants_score;
     let conn = Arc::new(conn);
     let accelerator = device.accelerator.clone();
     let benchmark = app
@@ -233,6 +235,7 @@ async fn run_peer(app: SharedState, peer: PeerRow, public_key: [u8; 32], socket:
         server_version: env!("CARGO_PKG_VERSION").to_string(),
         voices: app.library.specs(),
         benchmark,
+        score: app.scheduler.peer_score(peer.id),
     };
     if send_json(&mut sink, &welcome).await.is_err() {
         app.scheduler.remove_peer(&conn);

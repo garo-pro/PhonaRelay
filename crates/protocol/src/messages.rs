@@ -157,6 +157,9 @@ pub enum PeerMessage {
         /// older than this field cannot.
         #[serde(default)]
         coded_audio: bool,
+        /// The peer understands [`ServerMessage::Score`]. Peers older than this field do not.
+        #[serde(default)]
+        wants_score: bool,
     },
     /// The set of voices on disk changed (download finished or voice removed).
     Voices { voices: Vec<String> },
@@ -199,7 +202,13 @@ pub enum ServerMessage {
         voices: Vec<VoiceSpec>,
         /// The server has no valid score for this peer yet.
         benchmark: Option<BenchmarkRequest>,
+        /// The score the server already has for this peer. Servers older than this field
+        /// do not send it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        score: Option<f64>,
     },
+    /// The peer's score changed after a job. Only sent to peers that want it.
+    Score { score: f64 },
     /// The server's voices changed. Replaces the previous list.
     Voices { voices: Vec<VoiceSpec> },
     /// "Are you there and free?" for a job.
@@ -258,7 +267,21 @@ mod tests {
     fn hello_of_older_peers_still_parses() {
         let json = r#"{"type":"hello","protocol_version":1,"client_version":"0.1.0","device":{"hostname":"h","os":"o","arch":"a","cpu_name":"c","cpu_threads":8,"memory_total":0,"gpus":[],"backend":"cpu","accelerator":"c"},"voices":[],"busy":false}"#;
         let hello: PeerMessage = serde_json::from_str(json).unwrap();
-        assert!(matches!(hello, PeerMessage::Hello { coded_audio: false, .. }));
+        assert!(matches!(
+            hello,
+            PeerMessage::Hello {
+                coded_audio: false,
+                wants_score: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn welcome_of_older_servers_still_parses() {
+        let json = r#"{"type":"welcome","peer_id":"00000000-0000-0000-0000-000000000000","server_version":"0.1.0","voices":[],"benchmark":null}"#;
+        let welcome: ServerMessage = serde_json::from_str(json).unwrap();
+        assert!(matches!(welcome, ServerMessage::Welcome { score: None, .. }));
     }
 
     #[test]

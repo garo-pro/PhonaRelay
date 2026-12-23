@@ -324,6 +324,7 @@ impl Agent {
             voices: Vec::new(),
             busy: false,
             coded_audio: true,
+            wants_score: true,
         };
         if sink.send(json_message(&hello)).await.is_err() {
             return SessionEnd::Disconnected("sending hello failed".into());
@@ -340,6 +341,7 @@ impl Agent {
             server_version,
             voices: mut offered,
             benchmark,
+            score,
         }) = welcome
         else {
             return SessionEnd::Disconnected(
@@ -355,6 +357,11 @@ impl Agent {
             s.backend = backend;
             s.accelerator = accelerator;
             s.last_error = None;
+            // An older server sends no score; then one measured earlier stays valid
+            // unless the server asks for a new benchmark.
+            if score.is_some() || benchmark.is_some() {
+                s.score = score;
+            }
         });
 
         // Outgoing messages go through one channel so job tasks can send too.
@@ -482,7 +489,10 @@ impl Agent {
                                         job.cancel.cancel();
                                     }
                                 }
+                                ServerMessage::Score { score } => self.set_status(|s| s.score = Some(score)),
                                 ServerMessage::RunBenchmark { request } => {
+                                    // The score so far was measured with another voice.
+                                    self.set_status(|s| s.score = None);
                                     pending_benchmark = Some(request);
                                     self.update_voices(&offered, pending_benchmark.as_ref(), &wanted_tx);
                                 }
