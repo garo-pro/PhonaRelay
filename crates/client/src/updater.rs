@@ -77,6 +77,18 @@ pub fn pick_candidate(
     })
 }
 
+/// Whether the release has the client for this platform; the macOS one is added later.
+fn ready(candidate: &Candidate) -> bool {
+    let ready = candidate
+        .release
+        .asset(&release::client_asset_name(&candidate.label))
+        .is_some();
+    if !ready {
+        info!("{} is not out for this platform yet", candidate.description);
+    }
+    ready
+}
+
 /// Checks for an update. Returns `None` when this build is current.
 pub async fn check(
     client: &reqwest::Client,
@@ -96,7 +108,7 @@ pub async fn check(
     } else {
         None
     };
-    Ok(pick_candidate(info, settings, &releases, dev_commit.as_deref()))
+    Ok(pick_candidate(info, settings, &releases, dev_commit.as_deref()).filter(ready))
 }
 
 /// Whether every file of `package` is installed with the hash the manifest names.
@@ -428,6 +440,26 @@ mod tests {
         let releases = vec![rel("v0.1.0", false)];
         let c = pick_candidate(&info("0.1.0", "dev", "x"), &UpdateSettings::default(), &releases, None).unwrap();
         assert_eq!(c.label, "0.1.0");
+    }
+
+    #[test]
+    fn a_release_without_this_platform_waits() {
+        let mut releases = vec![rel("v0.2.0", false)];
+        let pick = |releases: &[Release]| {
+            pick_candidate(
+                &info("0.1.0", "stable", "a"),
+                &UpdateSettings::default(),
+                releases,
+                None,
+            )
+            .unwrap()
+        };
+        assert!(!ready(&pick(&releases)));
+        releases[0].assets.push(release::Asset {
+            name: release::client_asset_name("0.2.0"),
+            browser_download_url: String::new(),
+        });
+        assert!(ready(&pick(&releases)));
     }
 
     fn manifest() -> PackageManifest {

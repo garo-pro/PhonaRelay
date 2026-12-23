@@ -1,0 +1,37 @@
+name: Retry release
+
+# Starts the jobs of a release again that never got a machine, which happens to macOS
+# often: GitHub cancels a job that has waited 15 minutes. Jobs that ran and failed are
+# left alone, and so is a release that a newer commit has replaced.
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  retry:
+    name: Try again
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 20
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN: ${{ github.event.workflow_run.id }}
+      REF: ${{ github.event.workflow_run.head_branch }}
+      SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - run: |
+          ran=$(gh api "repos/$GH_REPO/actions/runs/$RUN/jobs?per_page=100" --jq \
+            '.jobs[] | select(.conclusion == ("failure", "cancelled", "timed_out") and .runner_id != 0) | .name')
+          if [ -n "$ran" ]; then
+            echo "::notice::not trying again, these jobs ran and failed: $ran"
+          elif [ "$(gh api "repos/$GH_REPO/commits/$REF" --jq .sha)" != "$SHA" ]; then
+            echo "::notice::not trying again, $REF has moved on"
+          else
+            gh run rerun "$RUN" --failed
+          fi

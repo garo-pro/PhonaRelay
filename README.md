@@ -298,7 +298,7 @@ Local builds have automatic updates disabled; they are enabled by setting `PHONA
    The older Ed25519 settings (`MINISIGN_SECRET_KEY`, `MINISIGN_PASSWORD`, `MINISIGN_PUBLIC_KEY`) are optional: while the secret is set, assets are signed with both keys, so clients built with the Ed25519 key can still update to a build with the new key.
 3. Bump `version` in `Cargo.toml`, then tag: `git tag v0.2.0 && git push --tags`.
 
-Every push to `main` publishes a development build. Release assets:
+Every push to `main` publishes a development build. Releases do not wait for macOS, because GitHub is often short of machines for it: the macOS client is added to the release once it is built, and `retry-release.yml` starts that job again when it never got a machine. Until then, clients on a Mac stay on the version they have. Release assets:
 
 | Asset | Contents |
 |---|---|

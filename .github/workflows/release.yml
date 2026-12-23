@@ -3,6 +3,9 @@ name: Release
 # Stable releases: push a tag "vX.Y.Z" that matches the workspace version.
 # Development builds: every push to main replaces the rolling "dev" pre-release.
 #
+# GitHub is often short of macOS machines and gives up after 15 minutes, so releases do
+# not wait for macOS: its client is added once it is built. retry-release.yml tries again.
+#
 # Signing (minisign 2, https://github.com/jedisct1/minisign):
 #   secret   MINISIGN2_SECRET_KEY  content of an SLH-DSA secret key file
 #                                  (`minisign -G -p minisign2.pub -s minisign2.key`)
@@ -190,7 +193,7 @@ jobs:
         run: scripts/package-client-macos.sh "${{ needs.meta.outputs.label }}" target/release/phonarelay-client dist/engine/lib dist/release
       - uses: actions/upload-artifact@v7
         with:
-          name: client-macos
+          name: macos-client
           path: dist/release/*.zip
 
   server-linux:
@@ -218,7 +221,7 @@ jobs:
 
   publish:
     name: Sign and publish
-    needs: [meta, client-windows, client-linux, client-macos, server-linux]
+    needs: [meta, client-windows, client-linux, server-linux]
     # Skipped until the signing key is configured (see the header of this file).
     if: vars.MINISIGN2_PUBLIC_KEY != '' || vars.MINISIGN_PUBLIC_KEY != ''
     runs-on: ubuntu-latest
@@ -229,6 +232,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
+          pattern: "{client,server}-*"
           path: artifacts
           merge-multiple: true
       # Lets clients skip the engine archive when its files did not change
@@ -242,41 +246,7 @@ jobs:
           MINISIGN2_PUBLIC_KEY: ${{ vars.MINISIGN2_PUBLIC_KEY }}
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
           MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
-        run: |
-          if [ -n "$MINISIGN2_PUBLIC_KEY" ] && [ -z "$MINISIGN2_SECRET_KEY" ]; then
-            echo "::error::the MINISIGN2_SECRET_KEY secret is missing"
-            exit 1
-          fi
-          if [ -z "$MINISIGN2_SECRET_KEY" ] && [ -z "$MINISIGN_SECRET_KEY" ]; then
-            echo "::error::no signing key: set the MINISIGN2_SECRET_KEY secret"
-            exit 1
-          fi
-          tarball="minisign-$MINISIGN_VERSION-linux.tar.gz"
-          curl -fsSL -o "$RUNNER_TEMP/$tarball" \
-            "https://github.com/jedisct1/minisign/releases/download/$MINISIGN_VERSION/$tarball"
-          echo "$MINISIGN_SHA256  $RUNNER_TEMP/$tarball" | sha256sum -c -
-          tar xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP" minisign-linux/x86_64/minisign
-          minisign="$RUNNER_TEMP/minisign-linux/x86_64/minisign"
-          "$minisign" -v
-          umask 077
-          # sign KEY PASSWORD: signs every asset; minisign picks .minisig2 for an
-          # SLH-DSA key and .minisig for an Ed25519 key.
-          sign() {
-            printf '%s\n' "$1" > "$RUNNER_TEMP/release.key"
-            for file in artifacts/*.zip artifacts/*.tar.gz artifacts/phonarelay-manifest-*.json; do
-              # minisign reads the password from stdin when it is not a terminal.
-              printf '%s\n' "$2" |
-                "$minisign" -S -s "$RUNNER_TEMP/release.key" -m "$file" -t "PhonaRelay $LABEL $(basename "$file")"
-            done
-            rm -f "$RUNNER_TEMP/release.key"
-          }
-          if [ -n "$MINISIGN2_SECRET_KEY" ]; then
-            sign "$MINISIGN2_SECRET_KEY" "$MINISIGN2_PASSWORD"
-          fi
-          if [ -n "$MINISIGN_SECRET_KEY" ]; then
-            sign "$MINISIGN_SECRET_KEY" "$MINISIGN_PASSWORD"
-          fi
-          ls -l artifacts
+        run: scripts/sign-release.sh artifacts "$LABEL"
       - name: Stable release
         if: needs.meta.outputs.channel == 'stable'
         run: |
@@ -295,3 +265,40 @@ jobs:
             --target "$GITHUB_SHA" \
             --title "Development build" \
             --notes "Automatic build of ${GITHUB_SHA::8}. Clients with development builds enabled install it automatically."
+
+  publish-macos:
+    name: Add the macOS client
+    needs: [meta, client-macos, publish]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      LABEL: ${{ needs.meta.outputs.label }}
+      TAG: ${{ needs.meta.outputs.channel == 'dev' && 'dev' || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: macos-client
+          path: artifacts
+      - name: Package manifest
+        run: python3 scripts/release-manifest.py artifacts "$LABEL"
+      - name: Sign
+        env:
+          MINISIGN2_SECRET_KEY: ${{ secrets.MINISIGN2_SECRET_KEY }}
+          MINISIGN2_PASSWORD: ${{ secrets.MINISIGN2_PASSWORD }}
+          MINISIGN2_PUBLIC_KEY: ${{ vars.MINISIGN2_PUBLIC_KEY }}
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: scripts/sign-release.sh artifacts "$LABEL"
+      - name: Upload
+        run: |
+          set -o pipefail
+          # The rolling release may have moved on while this waited for a machine.
+          if [ "$TAG" = dev ]; then
+            commit=$(gh release download dev --pattern dev-build.json --output - | jq -r .commit)
+            if [ "$commit" != "$GITHUB_SHA" ]; then
+              echo "::notice::the dev release is now at $commit; not adding this build"
+              exit 0
+            fi
+          fi
+          gh release upload "$TAG" artifacts/* --clobber
