@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -407,15 +408,32 @@ bool gpu_starts_slowly(const pr_voice & voice) {
 }
 
 // Speaks the queued sentences with the split model. Returns false when aborted.
+// While one sentence is decoded, the next one is already encoded: the encoder does not use
+// all cores, and with a graphics card the CPU would have nothing to do meanwhile.
 template <typename Emit, typename Aborted>
 bool speak_split(const pr_voice & voice, bool stream, const Emit & emit, const Aborted & aborted) {
     auto & queue = voice.synth->phoneme_id_queue;
     const bool has_gpu = voice.decoder_gpu.session != nullptr;
-    for (int sentence = 0; !queue.empty(); queue.pop(), ++sentence) {
+    std::future<latent> next; // waits for its thread when it goes out of scope
+    const auto encode_next = [&] {
+        if (voice.threads > 1 && !queue.empty() && !aborted()) {
+            next = std::async(std::launch::async, [&voice, ids = std::move(queue.front().second)] {
+                return encode_sentence(voice, ids);
+            });
+            queue.pop();
+        }
+    };
+    for (int sentence = 0; next.valid() || !queue.empty(); ++sentence) {
         if (aborted()) {
             return false;
         }
-        const latent z     = encode_sentence(voice, queue.front().second);
+        latent z;
+        if (next.valid()) {
+            z = next.get();
+        } else {
+            z = encode_sentence(voice, queue.front().second);
+            queue.pop();
+        }
         bool         start = true;
         const auto   piece = [&](const std::vector<int16_t> & pcm) {
             emit(pcm, start);
@@ -427,6 +445,8 @@ bool speak_split(const pr_voice & voice, bool stream, const Emit & emit, const A
             piece(decode_window(voice, gpu ? voice.decoder_gpu : voice.decoder, z, 0, FIRST_FRAMES));
             position = FIRST_FRAMES;
         }
+        // Not earlier: the first audio for a listener gets all cores.
+        encode_next();
         decode_rest(voice, z, position, gpu, stream, piece, aborted);
     }
     return !aborted();
