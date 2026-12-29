@@ -28,7 +28,7 @@ ogg = "0.9"
 opusic-sys = "0.7"
 rand.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-manual-roots-no-provider", "http2"] }
-rpassword = "7"
+rpassword = "8"
 rusqlite = { version = "0.40", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 serde.workspace = true

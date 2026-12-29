@@ -28,7 +28,7 @@ libloading = "0.9"
 minisign-verify = "0.3"
 rand.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-manual-roots-no-provider", "http2"] }
-rpassword = "7"
+rpassword = "8"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 rustls-pemfile = "2"
 semver = "1"
